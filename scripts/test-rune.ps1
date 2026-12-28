@@ -1,4 +1,4 @@
-# Run with pwsh -NoProfile -File tests/rune.ps1 in a separate process.
+# Run with pwsh -NoProfile -File scripts/test-rune.ps1 in a separate process.
 # A loopback-only test peer selects tool calls. No model or user profile is used.
 param(
     [string]$Rune = "$HOME\AppData\Local\Programs\ai.opencode.desktop\opencode-cli.exe",
@@ -34,9 +34,9 @@ Remove-Item Env:OPENCODE_CONFIG, Env:OPENCODE_CONFIG_CONTENT, Env:OPENCODE_SERVE
 New-Item -ItemType Directory -Path $work,$config,$env:LOCALAPPDATA | Out-Null
 Copy-Item -LiteralPath $binary -Destination "$profileRoot\veylith.exe"
 $binary = "$profileRoot\veylith.exe"
-Copy-Item -Path "$PSScriptRoot\fixtures\small\*" -Destination $work
+Copy-Item -Path "$repo\tests\fixtures\small\*" -Destination $work
 if ($Variant -ne 'matching') {
-    Copy-Item -LiteralPath "$PSScriptRoot\fixtures\review\$Variant.js" -Destination "$work\profile.js" -Force
+    Copy-Item -LiteralPath "$repo\tests\fixtures\review\$Variant.js" -Destination "$work\profile.js" -Force
 }
 $privateMarker = 'SYNTHETIC_DATA_298514'
 [IO.File]::AppendAllText("$work\profile.js", "`r`n/* $privateMarker */")

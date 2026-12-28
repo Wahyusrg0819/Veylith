@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 256" width="960" height="256" role="img" aria-labelledby="title">
+  <title id="title">Veylith MCP</title>
+  <defs>
+    <linearGradient id="sea" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#122d43"/>
+      <stop offset="1" stop-color="#081425"/>
+    </linearGradient>
+    <linearGradient id="mantle" x1="0" y1="28" x2="0" y2="218" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9bffdf"/>
+      <stop offset=".42" stop-color="#42ecd4"/>
+      <stop offset="1" stop-color="#29a8ff"/>
+    </linearGradient>
+    <g id="arms" fill="none" stroke="url(#mantle)" stroke-width="15" stroke-linecap="round">
+      <path d="M92 107C85 134 48 143 37 119C28 99 48 89 55 104"/>
+      <path d="M103 124C91 165 45 136 37 169C32 192 56 198 62 179"/>
+      <path d="M114 139C108 164 83 157 83 185C83 203 74 211 62 212"/>
+      <path d="M126 138C134 165 99 173 109 205L113 218"/>
+    </g>
+  </defs>
+  <rect width="960" height="256" rx="32" fill="url(#sea)"/>
+  <g transform="translate(56 22) scale(.84)">
+    <use xlink:href="#arms"/>
+    <use xlink:href="#arms" transform="translate(256) scale(-1 1)"/>
+    <path fill="url(#mantle)" d="M128 29C91 29 71 57 71 92C71 125 91 151 128 151C165 151 185 125 185 92C185 57 165 29 128 29Z"/>
+    <path fill="#0b1d32" d="M85 89Q86 81 95 85L128 103L161 85Q170 81 171 89C174 108 157 123 143 117L128 133L113 117C99 123 82 108 85 89Z"/>
+    <g fill="#b6ffed">
+      <circle cx="104" cy="103" r="6.5"/>
+      <circle cx="152" cy="103" r="6.5"/>
+    </g>
+  </g>
+  <g fill="#f4faff" transform="translate(283 73)">
+    <path d="M0 0H22L48 78L74 0H96L59 101H36Z"/>
+    <path fill-rule="evenodd" d="M164 70H109C111 81 119 87 131 87C140 87 147 84 153 78L163 90C155 98 144 103 130 103C105 103 89 87 89 63C89 40 105 23 128 23C152 23 165 40 165 63ZM109 56H146C145 45 138 39 128 39C118 39 111 45 109 56Z"/>
+    <path d="M168 25H190L210 79L229 25H249L218 106C211 125 202 134 184 134H176V117H183C192 117 196 114 200 104L201 101Z"/>
+    <path d="M259 -4H279V101H259ZM297 25H317V101H297Z"/>
+    <circle cx="307" cy="3" r="11.5" fill="#59efd7"/>
+    <path d="M342 6H362V25H382V42H362V75Q362 85 373 85H382V101Q377 103 369 103Q342 103 342 77V42H329V25H342Z"/>
+    <path d="M396 -4H416V34Q424 23 440 23C458 23 469 35 469 56V101H449V60Q449 41 434 41Q416 41 416 62V101H396Z"/>
+  </g>
+  <g fill="none" stroke="#65efda" stroke-width="5" stroke-linejoin="round" stroke-linecap="round" transform="translate(781 141)">
+    <path d="M0 31V1L12 20L24 1V31M58 6C55 2 52 1 47 1C30 1 30 31 47 31Q54 31 58 26M70 31V1H81C95 1 95 19 81 19H70"/>
+  </g>
+</svg>

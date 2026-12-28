@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Veylith MCP octopus icon</title>
+  <defs>
+    <linearGradient id="sea" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#122d43"/>
+      <stop offset="1" stop-color="#081425"/>
+    </linearGradient>
+    <linearGradient id="mantle" x1="0" y1="28" x2="0" y2="218" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9bffdf"/>
+      <stop offset=".42" stop-color="#42ecd4"/>
+      <stop offset="1" stop-color="#29a8ff"/>
+    </linearGradient>
+    <g id="arms" fill="none" stroke="url(#mantle)" stroke-width="15" stroke-linecap="round">
+      <path d="M92 107C85 134 48 143 37 119C28 99 48 89 55 104"/>
+      <path d="M103 124C91 165 45 136 37 169C32 192 56 198 62 179"/>
+      <path d="M114 139C108 164 83 157 83 185C83 203 74 211 62 212"/>
+      <path d="M126 138C134 165 99 173 109 205L113 218"/>
+    </g>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="60" fill="url(#sea)" stroke="#204258" stroke-width="2"/>
+  <use xlink:href="#arms"/>
+  <use xlink:href="#arms" transform="translate(256) scale(-1 1)"/>
+  <path fill="url(#mantle)" d="M128 29C91 29 71 57 71 92C71 125 91 151 128 151C165 151 185 125 185 92C185 57 165 29 128 29Z"/>
+  <path fill="#0b1d32" d="M85 89Q86 81 95 85L128 103L161 85Q170 81 171 89C174 108 157 123 143 117L128 133L113 117C99 123 82 108 85 89Z"/>
+  <g fill="#b6ffed">
+    <circle cx="104" cy="103" r="6.5"/>
+    <circle cx="152" cy="103" r="6.5"/>
+  </g>
+</svg>

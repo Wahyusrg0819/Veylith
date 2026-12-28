@@ -7,7 +7,7 @@ $previous = $env:LOCALAPPDATA
 $base = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ("../target/acl-" + [guid]::NewGuid()))
 try {
     $env:LOCALAPPDATA = $base.FullName
-    $root = (Resolve-Path (Join-Path $PSScriptRoot 'fixtures/small')).Path
+    $root = (Resolve-Path (Join-Path $PSScriptRoot '../tests/fixtures/small')).Path
     $null = '' | & $executable --root $root 2>$null
     $database = Get-ChildItem -LiteralPath $base -Recurse -Filter '*.redb'
     if ($database.Count -ne 1) { throw 'Expected a single cache database' }

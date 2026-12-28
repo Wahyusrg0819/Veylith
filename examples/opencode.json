@@ -1,0 +1,19 @@
+{
+  "mcp": {
+    "servers": {
+      "veylith": {
+        "type": "local",
+        "codemode": false,
+        "pool": false,
+        "command": [
+          "D:\\Veylith\\target\\release\\veylith.exe",
+          "--root",
+          "D:\\Veylith\\tests\\fixtures\\small"
+        ],
+        "timeout": {
+          "execution": 15000
+        }
+      }
+    }
+  }
+}
