@@ -1,0 +1,4 @@
+# Preserve fixture byte offsets and deterministic source snapshots.
+* text=auto eol=lf
+*.html text eol=lf
+*.js text eol=lf

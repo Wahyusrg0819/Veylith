@@ -1,0 +1,261 @@
+# Run with pwsh -NoProfile -File tests/rune.ps1 in a separate process.
+# A loopback-only test peer selects tool calls. No model or user profile is used.
+param(
+    [string]$Rune = "$HOME\AppData\Local\Programs\ai.opencode.desktop\opencode-cli.exe",
+    [switch]$WithoutSkill,
+    [ValidateSet('matching','different','unresolved')][string]$Variant='matching',
+    [switch]$Restart,
+    [switch]$Release
+)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$flavor = if ($Release) { 'release' } else { 'debug' }
+$binary = (Get-Item -LiteralPath "$repo\target\$flavor\veylith.exe").FullName
+$profileRoot = Join-Path $repo ('target\rune-' + [guid]::NewGuid().ToString('N'))
+$work = Join-Path $profileRoot 'workspace'
+$config = Join-Path $profileRoot 'config\opencode'
+$env:HOME = $env:USERPROFILE = $profileRoot
+$env:APPDATA = "$profileRoot\roaming"
+$env:LOCALAPPDATA = "$profileRoot\local"
+$env:XDG_DATA_HOME = "$profileRoot\data"
+$env:XDG_STATE_HOME = "$profileRoot\state"
+$env:XDG_CONFIG_HOME = "$profileRoot\config"
+$env:XDG_CACHE_HOME = "$profileRoot\cache"
+$env:OPENCODE_TEST_HOME = $profileRoot
+$env:OPENCODE_CONFIG_DIR = $config
+$env:OPENCODE_DISABLE_AUTOUPDATE = 'true'
+$env:OPENCODE_DISABLE_MODELS_FETCH = 'true'
+$env:OPENCODE_DISABLE_DEFAULT_PLUGINS = 'true'
+$env:OPENCODE_DISABLE_LSP_DOWNLOAD = 'true'
+$env:VEYLITH_LOCAL_TEST = 'synthetic'
+Remove-Item Env:OPENCODE_CONFIG, Env:OPENCODE_CONFIG_CONTENT, Env:OPENCODE_SERVER_URL -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Path $work,$config,$env:LOCALAPPDATA | Out-Null
+Copy-Item -LiteralPath $binary -Destination "$profileRoot\veylith.exe"
+$binary = "$profileRoot\veylith.exe"
+Copy-Item -Path "$PSScriptRoot\fixtures\small\*" -Destination $work
+if ($Variant -ne 'matching') {
+    Copy-Item -LiteralPath "$PSScriptRoot\fixtures\review\$Variant.js" -Destination "$work\profile.js" -Force
+}
+$privateMarker = 'SYNTHETIC_DATA_298514'
+[IO.File]::AppendAllText("$work\profile.js", "`r`n/* $privateMarker */")
+$original = "# Existing workspace guidance`r`nKeep local formatting."
+$guidance = "$repo\integrations\rune\AGENTS.md"
+$skillFile = "$repo\integrations\rune\skills\veylith\SKILL.md"
+$hasGuidance = Test-Path -LiteralPath $guidance
+if (!(Test-Path -LiteralPath $skillFile)) { $WithoutSkill = $true }
+if ($hasGuidance) { $block = [IO.File]::ReadAllText($guidance) }
+$marker = '<!-- veylith:start -->'
+$agents = Join-Path $work 'AGENTS.md'
+[IO.File]::WriteAllText($agents,$original)
+if ($hasGuidance) {
+foreach ($attempt in 1..2) {
+    $current = [IO.File]::ReadAllText($agents)
+    if (!$current.Contains($marker)) {
+        [IO.File]::AppendAllText($agents,"`r`n`r`n" + $block)
+    } elseif (!$current.EndsWith($block)) { throw 'Guidance conflict' }
+}
+if ([IO.File]::ReadAllText($agents) -cne ($original + "`r`n`r`n" + $block)) {throw 'Duplicate guidance'}
+}
+if (!$WithoutSkill) {
+    New-Item -ItemType Directory -Path "$work\.opencode\skills" | Out-Null
+    Copy-Item -LiteralPath "$repo\integrations\rune\skills\veylith" -Destination "$work\.opencode\skills" -Recurse
+}
+
+function Read-TestRequest([Net.Sockets.TcpClient]$Client) {
+    $stream = $Client.GetStream()
+    $stream.ReadTimeout = 10000
+    $header = ''
+    while (!$header.EndsWith("`r`n`r`n")) {
+        $byte = $stream.ReadByte()
+        if ($byte -lt 0 -or $header.Length -gt 8192) { throw 'Missing HTTP headers' }
+        $header += [char]$byte
+    }
+    if ($header -notmatch '(?im)^content-length:\s*(\d+)' -or [int]$Matches[1] -gt 4194304) { throw 'Bad length' }
+    $bytes = [byte[]]::new([int]$Matches[1])
+    $stream.ReadExactly($bytes,0,$bytes.Length)
+    return ([Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable)
+}
+
+function Send-TestResponse($Client,$Model,$Name,$Arguments,$Step) {
+    $delta = @{role='assistant'}
+    $reason = 'stop'
+    if ($Name) {
+        $reason = 'tool_calls'
+        $delta.tool_calls = @(@{index=0; id="call_$Step"; type='function';function=@{
+            name=$Name; arguments=($Arguments | ConvertTo-Json -Compress -Depth 10)
+        }})
+    } else {
+        $delta.content = if ($answer) { $answer } else { 'Synthetic transport test completed.' }
+    }
+    $lines = foreach ($item in @(@{index=0;delta=$delta;finish_reason=$null},@{index=0;delta=@{};finish_reason=$reason})) {
+        $chunk = @{id="chatcmpl_$Step";object='chat.completion.chunk';created=1;model=$Model;choices=@($item)}
+        'data: ' + ($chunk | ConvertTo-Json -Compress -Depth 15)
+    }
+    $crlf = [string][char]13 + [char]10
+    $body = ($lines -join ($crlf*2)) + ($crlf*2) + 'data: [DONE]' + ($crlf*2)
+    $headers = "HTTP/1.1 200 OK" + $crlf + "Content-Type: text/event-stream" + $crlf + "Connection: close" + ($crlf*2)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($headers + $body)
+    $Client.GetStream().Write($bytes,0,$bytes.Length)
+    $Client.Close()
+}
+
+$peer = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$peer.Start()
+try {
+    $port = $peer.LocalEndpoint.Port
+    $settings = @{
+        model='loopback/fixture'
+        providers=@{loopback=@{name='Local transport test';env=@('VEYLITH_LOCAL_TEST')
+            package='@opencode/ai/providers/openai-compatible'
+            settings=@{baseURL="http://127.0.0.1:$port/v1"}
+            models=@{fixture=@{name='Synthetic test'}}
+        }}
+        mcp=@{servers=@{veylith=@{type='local';codemode=$false;pool=$false;timeout=@{execution=15000};command=@($binary,'--root',$work)}}}
+    }
+    $settings | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath "$config\opencode.json"
+    $passes=if($Restart){2}else{1}
+    foreach ($pass in 1..$passes) {
+    $stdout = "$profileRoot\events-$pass.jsonl"
+    $stderr = "$profileRoot\stderr-$pass.txt"
+    Write-Output "Test directory $profileRoot"
+    $run = Start-Process -FilePath $Rune -WorkingDirectory $work -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ArgumentList @(
+        'run','--standalone','--format','json','--model','loopback/fixture','--title','Veylith-test',
+        '"Index this synthetic workspace with permission and trace the Simpan button."')
+    $step = 0
+    $answer = $null
+    $loaded = $false
+    $finished = $false
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (!$run.HasExited -and $timer.Elapsed.TotalSeconds -lt 75) {
+        if (!$peer.Pending()) {
+            if ($step -eq 10 -and (Select-String -LiteralPath $stdout -Pattern '"reason":"stop"' -Quiet)) {
+                $finished = $true
+                break
+            }
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        $client = $peer.AcceptTcpClient()
+        $request = Read-TestRequest $client
+        $names = @($request.tools | ForEach-Object { $_.function.name })
+        $last = $request.messages[-1]
+        $name = $null
+        $arguments = @{}
+        if ($names.Count -gt 0 -and $names[0]) {
+            $all = $request.messages | ConvertTo-Json -Depth 16 -Compress
+            if ($step -eq 0) {
+                foreach ($required in 'status','index_project','search','inspect','relationships','get_context') {
+                    if ("veylith_$required" -notin $names) {throw "Missing tool $required"}
+                }
+                Write-Output ('Tools ' + ($names -join ','))
+                Write-Output ('AGENTS ' + $all.Contains('Prefer Veylith') + ' Skill ' + $all.Contains('Trace local HTML button events'))
+                if (($all.Contains('Prefer Veylith') -ne $hasGuidance) -or ($all.Contains('Trace local HTML button events') -eq [bool]$WithoutSkill)) { throw 'Unexpected guidance discovery' }
+                $process = Get-Process -Name veylith -ErrorAction SilentlyContinue | Where-Object Path -eq $binary
+                if (!$process) {throw 'Veylith child not found'}
+                if (!$WithoutSkill -and !$loaded) {
+                    $spec = ($request.tools | Where-Object { $_.function.name -eq 'skill' }).function.parameters
+                    Write-Output ($spec | ConvertTo-Json -Depth 6 -Compress)
+                    Send-TestResponse $client $request.model 'skill' @{id='veylith'} 'skill'
+                    $loaded=$true
+                    continue
+                }
+            }
+            if ($last.role -eq 'tool') {
+                $content = $last.content
+                if ($content -is [array]) { $content = $content[0].text }
+                if ($content.Contains($privateMarker) -or ($step -gt 0 -and $content.Contains($work))) {throw 'Unexpected disclosure'}
+                if ($step -ne 6 -and $content.Contains('tersimpan.')) {throw 'Unrequested source literal'}
+                if ($step -eq 0) {
+                    if (!$content.Contains('Use the actual tool names')) {throw 'Skill body not loaded'}
+                } elseif ($step -ne 9) { $body = $content | ConvertFrom-Json -AsHashtable }
+            }
+            $action = switch ($step) {
+                0 { 'status' }
+                1 {
+                    if ($pass -eq 2 -and ($body.revision -ne $revision -or $body.data.status -ne 'ready')) {throw 'Restart lost published revision'}
+                    'index_project'
+                }
+                2 {
+                    if ($pass -eq 2 -and ($body.revision -ne $revision -or $body.data.recalculated -ne 0)) {throw 'Unexpected rebuild'}
+                    $revision=$body.revision
+                    $arguments=@{kind='element';query='Simpan'}; 'search'
+                }
+                3 {
+                    $save=$body.data.matches[0].node_id
+                    $arguments=@{node_id=$save;revision=$revision;intent='event_flow';event='click'}; 'get_context'
+                }
+                4 {
+                    $paths=$body.data.paths
+                    if ($paths[1].label -ne 'onSave' -or $body.revision -ne $revision) {throw 'Missing handler'}
+                    $handler=$paths[1].node_id
+                    if ($Variant -eq 'unresolved') {
+                        if ($paths.Count -ne 2 -or 'UNRESOLVED_CALL' -notin $body.data.limitations) {throw 'Unresolved evidence was lost'}
+                    } elseif ($paths[2].label -ne 'showConfirmation' -or $paths[2].edge.resolution -ne 'resolved') {throw 'Unexpected static target'}
+                    $arguments=@{node_id=$handler;revision=$revision;direction='incoming';event='click'}; 'relationships'
+                }
+                5 {
+                    if ($body.data.paths[1].node_id -ne $save) {throw 'Missing reverse reference'}
+                    $arguments=@{node_id=$handler;revision=$revision;include_snippet=$true}; 'inspect'
+                }
+                6 {
+                    if ($body.revision -ne $revision) {throw 'Mixed revisions'}
+                    $classification=switch($Variant){
+                        'matching' { if (!$body.data.snippet.Contains('showConfirmation("Profil tersimpan.")')){throw 'Missing expected call'}; 'supported' }
+                        'different' { if (!$body.data.snippet.Contains('showConfirmation("Draf tersimpan.")')){throw 'Expected different argument'}; 'contradicted' }
+                        'unresolved' { if ('UNRESOLVED_CALL' -notin $body.data.diagnostics.reason){throw 'Expected diagnostic'}; 'insufficient' }
+                    }
+                    $refs=@($paths | ForEach-Object { "$($_.edge.evidence_id)@$($_.edge.file)[$($_.edge.locator.start),$($_.edge.locator.end))" }) -join ', '
+                    $answer="Synthetic REV-01 $revision. Static K1 $classification. Simpan click to onSave. Evidence $refs. K2 unverified, a display test is required."
+                    Write-Host $answer
+                    $arguments=@{kind='element';query='Batal'}; 'search'
+                }
+                7 { $arguments=@{node_id=$body.data.matches[0].node_id;revision=$revision}; 'inspect' }
+                8 {
+                    if ($body.data.node.label -ne 'Batal' -or $body.data.edges.Count -ne 0) {throw 'Unexpected second button'}
+                    if ($pass -eq $passes) {
+                        [IO.File]::AppendAllText("$work\profile.js","/* revision change */")
+                        $arguments=@{node_id=$handler;revision=$revision;include_snippet=$true}; 'inspect'
+                    } else { 'status' }
+                }
+                9 {
+                    if ($pass -eq $passes -and !$content.Contains('STALE_REVISION')) {throw 'Expected stale evidence rejection'}
+                    if ($pass -eq $passes) { $answer += ' Subsequent edit invalidated this review. Search again before using evidence.' }
+                }
+            }
+            if ($action) {
+                $name = $names | Where-Object { $_ -match "veylith.*$action$" } | Select-Object -First 1
+                if (!$name) {throw "Missing tool $action"}
+            }
+            $step++
+        }
+        Send-TestResponse $client $request.model $name $arguments $step
+        if ($step -gt 10) {throw 'Unexpected step'}
+    }
+    if (!$finished -and $run.HasExited -and $run.ExitCode -eq 0 -and $step -eq 10) { $finished=$true }
+    if (!$finished) {
+        Get-Content -LiteralPath $stderr -Tail 4
+        Get-Content -LiteralPath $stdout -Tail 3 | ForEach-Object { $_.Substring(0,[Math]::Min($_.Length,400)) }
+        throw "Rune did not complete the scripted sequence ($step)"
+    }
+    if ($pass -eq $passes) { $settings.mcp.servers=@{} }
+    $settings | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath "$config\opencode.json"
+    if (!$process.WaitForExit(10000)) {
+        Write-Output 'Closing the private CLI after its final event to deliver stdin EOF.'
+        if (!$run.HasExited) { $run.Kill($false) }
+        if (!$process.WaitForExit(5000)) {throw 'Veylith still running'}
+    }
+    if ((Get-Content -LiteralPath $stderr -Raw) -match $privateMarker) {throw 'Unexpected log disclosure'}
+    if (!$run.HasExited) { $run.Kill($false); $run.WaitForExit() }
+    }
+    $current = [IO.File]::ReadAllText($agents)
+    if ($hasGuidance) {
+    if (!$current.EndsWith($block)) {throw 'Guidance changed during test'}
+    [IO.File]::WriteAllText($agents,$current.Substring(0,$current.Length-$block.Length-4))
+    }
+    if ([IO.File]::ReadAllText($agents) -cne $original) {throw 'Existing guidance changed'}
+    Write-Output 'PASS detached Veylith process and restored original guidance'
+    Write-Output 'PASS Rune transport with synthetic provider'
+} finally {
+    $peer.Stop()
+    if ($run -and !$run.HasExited) { $run.Kill($true) }
+}

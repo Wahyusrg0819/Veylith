@@ -1,0 +1,38 @@
+# Keep only the project README in Git.
+*.md
+*.[mM][dD]
+!/README.md
+
+# Rust build output, test profiles and coverage
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.profraw
+*.profdata
+/coverage/
+/dist/
+
+# Local indexes, logs and developer settings
+*.redb
+*.redb.*
+*.log
+/.veylith/
+/.opencode/
+/.codex/
+/.agents/
+/.cache/
+/.vscode/
+/.idea/
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.tmp
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
