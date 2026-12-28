@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-          ref: 9b9b97af0a7969ef27161554c3bc7a54b3972bb3
+          ref: b568f28327d20ee676bbaa57276b1a78385f940c
       - name: Build locked Rust release and list licenses
         shell: pwsh
         run: |
