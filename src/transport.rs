@@ -252,17 +252,18 @@ impl Server {
             }
             if !minimal {
                 minimal = true;
-                if let Some(item) = body["data"]["matches"]
-                    .as_array_mut()
+                if let Some(item) = body["data"]
+                    .get_mut("matches")
+                    .and_then(Value::as_array_mut)
                     .and_then(|a| a.first_mut())
                 {
                     *item = json!({"node_id":item["node_id"],"kind":item["kind"],"omitted":"LIMIT_EXCEEDED"});
                 } else {
                     let data = &body["data"];
-                    let identity = data["node"]["node_id"]
+                    let identity = data["node_id"]
                         .as_str()
-                        .or_else(|| data["paths"][0]["node_id"].as_str())
-                        .or_else(|| data["node_id"].as_str());
+                        .or_else(|| data["node"]["node_id"].as_str())
+                        .or_else(|| data["paths"][0]["edge"]["from"].as_str());
                     body["data"] = json!({"node_id":identity,"omitted":"LIMIT_EXCEEDED","limitations":data["limitations"]});
                 }
                 continue;
@@ -540,6 +541,7 @@ impl Server {
             return self.respond(Some(&index), Err("STALE_REVISION"));
         }
         let data = index.clone();
+        let target_id = args.node_id.clone();
         let result = tokio::task::spawn_blocking(move || {
             data.graph.relationships(crate::query::Query {
                 node: &args.node_id,
@@ -554,6 +556,10 @@ impl Server {
         })
         .await
         .unwrap_or(Err("INVALID_GRAPH"));
+        let result = result.map(|mut data| {
+            data["node_id"] = json!(target_id);
+            data
+        });
         self.respond(Some(&index), result)
     }
 

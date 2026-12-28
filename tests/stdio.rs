@@ -482,6 +482,7 @@ fn three_context_intents_limits_and_single_copy_snippets() {
     small["budget_tokens"] = json!(600);
     let limited = c.call("get_context", small);
     assert_eq!(limited["truncated"], true);
+    assert_eq!(limited["data"]["node_id"], *save);
     assert!(limited["estimated_tokens"].as_u64().unwrap() <= 600);
     assert!(!limited["warnings"].as_array().unwrap().is_empty());
     let mut bad = args;
