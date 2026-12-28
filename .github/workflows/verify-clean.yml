@@ -1,0 +1,109 @@
+name: Veylith clean Windows check
+on:
+  push:
+    branches: ['verify/windows-9b9b97a']
+    paths: ['.github/workflows/verify-clean.yml']
+permissions:
+  contents: read
+jobs:
+  clean-windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 9b9b97af0a7969ef27161554c3bc7a54b3972bb3
+      - name: Build locked Rust release and list licenses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          docker info --format '{{.OSType}}'
+          git rev-parse HEAD
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc +1.100.1 -Vv
+          cargo +1.100.1 build --release --locked -q
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $deps = cargo +1.100.1 metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $deps.packages | Sort-Object name,version | ForEach-Object { "$($_.name) $($_.version) $($_.license)" }
+      - name: Test single executable on clean offline Server Core
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $payload = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\veylith-payload"
+          Copy-Item -LiteralPath target\release\veylith.exe -Destination $payload.FullName
+          $smoke = @'
+          param([string]$Package='C:\payload',[string]$TestRoot='C:\veylith-test',[switch]$Local)
+          $ErrorActionPreference='Stop'
+          if(![Environment]::Is64BitOperatingSystem -or ![Environment]::Is64BitProcess){throw 'x64 required'}
+          if(!$Local){
+              foreach ($cmd in 'node.exe','nodejs.exe','python.exe','python3.exe','py.exe','ollama.exe','cargo.exe','rustc.exe','llama-server.exe'){
+                  if(Get-Command $cmd -ErrorAction SilentlyContinue){throw "Unexpected component $cmd"}
+              }
+              Write-Output "Clean Server Core $([Environment]::OSVersion.Version) x64. No JS, Python, model server or Rust toolchain in PATH."
+          }
+          $root=(New-Item -ItemType Directory -Path "$TestRoot\source" -Force).FullName
+          $bin=(New-Item -ItemType Directory -Path "$TestRoot\bin" -Force).FullName
+          $cache=(New-Item -ItemType Directory -Path "$TestRoot\data" -Force).FullName
+          Copy-Item -LiteralPath "$Package\veylith.exe" -Destination "$bin\veylith.exe"
+          if(@(Get-ChildItem $bin -Force).Count -ne 1){throw 'Unexpected files'}
+          Write-Output "Executable SHA256 $((Get-FileHash "$bin\veylith.exe").Hash)"
+          [IO.File]::WriteAllText("$root\case.html",'<button id="save">Save</button><script src="case.js"></script>')
+          [IO.File]::WriteAllText("$root\case.js",'function finish(){}function save(){finish()}document.getElementById("save").addEventListener("click",save);')
+          function Invoke-Request([int]$id,[string]$method,[hashtable]$parameters){
+              $p.StandardInput.WriteLine((@{jsonrpc='2.0';id=$id;method=$method;params=$parameters}|ConvertTo-Json -Compress -Depth 16))
+              $read=$p.StandardOutput.ReadLineAsync()
+              if(!$read.Wait(20000)){throw 'MCP timeout'}
+              if(!$read.Result){throw "Unexpected EOF $($p.StandardError.ReadToEnd())"}
+              $frame=($read.Result|ConvertFrom-Json)
+              if($frame.id -ne $id -or $frame.error -or $frame.result.isError){throw "Failed request $id"}
+              $frame.result
+          }
+          foreach($round in 1,2){
+              $start=New-Object System.Diagnostics.ProcessStartInfo
+              $start.FileName="$bin\veylith.exe"
+              $start.WorkingDirectory=$bin
+              $start.Arguments="--root $root"
+              $start.UseShellExecute=$false
+              $start.RedirectStandardInput=$start.RedirectStandardOutput=$start.RedirectStandardError=$true
+              $start.EnvironmentVariables.Clear()
+              $start.EnvironmentVariables['SystemRoot']=$env:SystemRoot
+              $start.EnvironmentVariables['PATH']="$env:SystemRoot\System32"
+              $start.EnvironmentVariables['LOCALAPPDATA']=$cache
+              $start.EnvironmentVariables['TEMP']=$cache
+              $start.EnvironmentVariables['TMP']=$cache
+              $p=[Diagnostics.Process]::Start($start)
+              try {
+                  $null=Invoke-Request 1 initialize @{protocolVersion='2025-11-25';capabilities=@{};clientInfo=@{name='clean';version='1'}}
+                  $p.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+                  $names=(Invoke-Request 2 'tools/list' @{}).tools.name
+                  if(($names|Sort-Object) -join ',' -ne 'get_context,index_project,inspect,relationships,search,status'){throw 'Tool list mismatch'}
+                  $status=(Invoke-Request 3 'tools/call' @{name='status';arguments=@{}}).structuredContent
+                  if($round -eq 1) {
+                      if($status.data.status -ne 'unindexed'){throw 'Unexpected previous data'}
+                      $idx=(Invoke-Request 4 'tools/call' @{name='index_project';arguments=@{}}).structuredContent
+                      if($idx.data.processed -ne 2 -or $idx.data.failed -ne 0){throw 'Index failed'}
+                      $revision=$idx.revision
+                  } elseif($status.revision -ne $revision -or $status.data.status -ne 'ready'){throw 'Revision lost'}
+                  $found=(Invoke-Request 5 'tools/call' @{name='search';arguments=@{kind='selector';query='#save'}}).structuredContent
+                  $flow=(Invoke-Request 6 'tools/call' @{name='get_context';arguments=@{node_id=$found.data.matches[0].node_id;revision=$revision;event='click';intent='event_flow'}}).structuredContent
+                  if($flow.revision -ne $revision -or $flow.data.paths[2].label -ne 'finish'){throw 'Bad context'}
+                  $caller=$flow.data.paths[1].node_id
+                  $inspect=(Invoke-Request 7 'tools/call' @{name='inspect';arguments=@{node_id=$caller;revision=$revision}}).structuredContent
+                  $links=(Invoke-Request 8 'tools/call' @{name='relationships';arguments=@{node_id=$caller;revision=$revision;direction='incoming'}}).structuredContent
+                  if($inspect.data.node.label -ne 'save' -or $links.data.paths[1].node_id -ne $found.data.matches[0].node_id){throw 'Evidence mismatch'}
+                  $p.StandardInput.Close()
+                  if(!$p.WaitForExit(10000) -or $p.ExitCode -ne 0 -or $p.StandardError.ReadToEnd()){throw 'Shutdown failed'}
+                  Write-Output "PASS round $round version $($status.data.server_version) revision $revision six tools and clean EOF"
+              }finally{if(!$p.HasExited){$p.Kill()};$p.Dispose()}
+          }
+          '@
+          [IO.File]::WriteAllText("$payload\smoke.ps1",$smoke)
+          $image = 'mcr.microsoft.com/windows/servercore:ltsc2022'
+          docker image inspect $image --format '{{.Id}} {{.OsVersion}}'
+          if ($LASTEXITCODE) { docker pull $image }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          docker run --rm --network none --isolation process --mount "type=bind,source=$payload,target=C:\payload,readonly" $image powershell.exe -NoLogo -NoProfile -NonInteractive -File C:\payload\smoke.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
