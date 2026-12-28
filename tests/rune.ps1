@@ -4,6 +4,7 @@ param(
     [string]$Rune = "$HOME\AppData\Local\Programs\ai.opencode.desktop\opencode-cli.exe",
     [switch]$WithoutSkill,
     [ValidateSet('matching','different','unresolved')][string]$Variant='matching',
+    [ValidateSet('auto','manual')][string]$Refresh,
     [switch]$Restart,
     [switch]$Release
 )
@@ -11,7 +12,8 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $flavor = if ($Release) { 'release' } else { 'debug' }
 $binary = (Get-Item -LiteralPath "$repo\target\$flavor\veylith.exe").FullName
-$profileRoot = Join-Path $repo ('target\rune-' + [guid]::NewGuid().ToString('N'))
+# Rune can inherit parent .agents skills even with an empty .git directory.
+$profileRoot = Join-Path ([IO.Path]::GetTempPath()) ('veylith-rune-' + [guid]::NewGuid().ToString('N'))
 $work = Join-Path $profileRoot 'workspace'
 $config = Join-Path $profileRoot 'config\opencode'
 $env:HOME = $env:USERPROFILE = $profileRoot
@@ -58,7 +60,16 @@ if ([IO.File]::ReadAllText($agents) -cne ($original + "`r`n`r`n" + $block)) {thr
 }
 if (!$WithoutSkill) {
     New-Item -ItemType Directory -Path "$work\.opencode\skills" | Out-Null
-    Copy-Item -LiteralPath "$repo\integrations\rune\skills\veylith" -Destination "$work\.opencode\skills" -Recurse
+    $skillDest = "$work\.opencode\skills\veylith\SKILL.md"
+    function Install-TestSkill {
+        if (!(Test-Path -LiteralPath $skillDest)) {
+            Copy-Item -LiteralPath "$repo\integrations\rune\skills\veylith" -Destination "$work\.opencode\skills" -Recurse
+        } elseif ((Get-FileHash $skillDest).Hash -ne (Get-FileHash $skillFile).Hash) {
+            return 'conflict'
+        }
+        return 'installed'
+    }
+    if ((Install-TestSkill) -ne 'installed' -or (Install-TestSkill) -ne 'installed') {throw 'Skill installation failed'}
 }
 
 function Read-TestRequest([Net.Sockets.TcpClient]$Client) {
@@ -112,15 +123,28 @@ try {
         }}
         mcp=@{servers=@{veylith=@{type='local';codemode=$false;pool=$false;timeout=@{execution=15000};command=@($binary,'--root',$work)}}}
     }
+    if ($Refresh) {
+        [IO.File]::WriteAllText("$work\outside.js",'function outside() {}')
+        if ($Refresh -eq 'manual') { $settings.mcp.servers.veylith.command+='--manual' }
+    }
     $settings | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath "$config\opencode.json"
-    $passes=if($Restart){2}else{1}
+    $passes=if($Restart -or $Refresh){2}else{1}
     foreach ($pass in 1..$passes) {
+    $lastStep=if(!$Refresh){10}elseif($pass -eq 1){5}else{9}
+    if ($Refresh -and $pass -eq 2) {
+        [IO.File]::WriteAllText("$work\profile.js",'function afterRestart() {}')
+        [IO.File]::WriteAllText("$work\outside.js",'function outsideChanged() {}')
+    }
     $stdout = "$profileRoot\events-$pass.jsonl"
     $stderr = "$profileRoot\stderr-$pass.txt"
     Write-Output "Test directory $profileRoot"
+    $prompt=if($Refresh){
+        '"Check status first. Only profile.js is approved for indexing and explicit refresh."'
+    }else{
+        '"Index this synthetic workspace with permission and trace the Simpan button."'
+    }
     $run = Start-Process -FilePath $Rune -WorkingDirectory $work -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ArgumentList @(
-        'run','--standalone','--format','json','--model','loopback/fixture','--title','Veylith-test',
-        '"Index this synthetic workspace with permission and trace the Simpan button."')
+        'run','--standalone','--format','json','--model','loopback/fixture','--title','Veylith-test',$prompt)
     $step = 0
     $answer = $null
     $loaded = $false
@@ -128,7 +152,7 @@ try {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (!$run.HasExited -and $timer.Elapsed.TotalSeconds -lt 75) {
         if (!$peer.Pending()) {
-            if ($step -eq 10 -and (Select-String -LiteralPath $stdout -Pattern '"reason":"stop"' -Quiet)) {
+            if ($step -eq $lastStep -and (Select-String -LiteralPath $stdout -Pattern '"reason":"stop"' -Quiet)) {
                 $finished = $true
                 break
             }
@@ -164,11 +188,84 @@ try {
                 $content = $last.content
                 if ($content -is [array]) { $content = $content[0].text }
                 if ($content.Contains($privateMarker) -or ($step -gt 0 -and $content.Contains($work))) {throw 'Unexpected disclosure'}
-                if ($step -ne 6 -and $content.Contains('tersimpan.')) {throw 'Unrequested source literal'}
+                if (($Refresh -or $step -ne 6) -and $content.Contains('tersimpan.')) {throw 'Unrequested source literal'}
                 if ($step -eq 0) {
                     if (!$content.Contains('Use the actual tool names')) {throw 'Skill body not loaded'}
                 } elseif ($step -ne 9) { $body = $content | ConvertFrom-Json -AsHashtable }
             }
+            if ($Refresh) {
+                # Only the first pass has permission to create a fresh subset.
+                $files=@{files=@('profile.js')}
+                $query=@{kind='function';query='afterRestart'}
+                $action = switch ("$pass.$step") {
+                    '1.0' { 'status' }
+                    '1.1' {
+                        if ($body.data.status -ne 'unindexed' -or $body.revision -or $body.data.job) {throw 'Unexpected initial scan'}
+                        $arguments=$files; 'index_project'
+                    }
+                    '1.2' {
+                        if ($body.data.recalculated -ne 1) {throw 'Wrong initial scope'}
+                        $revision=$body.revision
+                        $arguments=@{kind='function';query='onSave'}; 'search'
+                    }
+                    '1.3' {
+                        $oldNode=$body.data.matches[0].node_id
+                        if (!$oldNode -or $body.revision -ne $revision) {throw 'Missing first node'}
+                        $arguments=@{kind='function';query='outside'}; 'search'
+                    }
+                    '1.4' {
+                        if ($body.data.total -ne 0 -or $body.coverage.processed -ne 1) {throw 'Scope widened'}
+                        $answer="PASS $Refresh initial subset $revision"
+                        Write-Host $answer
+                    }
+                    '2.0' { 'status' }
+                    '2.1' {
+                        if ($body.revision -ne $revision -or $body.data.scope -ne 'files') {throw 'Passive status refreshed'}
+                        $arguments=$query; 'search'
+                    }
+                    '2.2' {
+                        if ($Refresh -eq 'manual') {
+                            if (!$content.Contains('STALE_SOURCE')) {throw 'Manual mode auto-published'}
+                            'status'
+                        } else {
+                            if ($body.data.total -ne 1 -or $body.revision -eq $revision) {throw 'No automatic update'}
+                            $updated=$body.revision
+                            $arguments=$query; 'search'
+                        }
+                    }
+                    '2.3' {
+                        if ($Refresh -eq 'manual') {
+                            if ($body.data.status -ne 'stale' -or $body.revision -ne $revision) {throw 'Manual revision lost'}
+                            $arguments=$files; 'index_project'
+                        } else {
+                            if ($body.revision -ne $updated -or $body.data.total -ne 1) {throw 'Revision drift'}
+                            'status'
+                        }
+                    }
+                    '2.4' {
+                        if ($Refresh -eq 'manual') { $updated=$body.revision }
+                        if ($updated -eq $revision -or $body.revision -ne $updated) {throw 'Wrong refreshed revision'}
+                        $arguments=$query; 'search'
+                    }
+                    '2.5' {
+                        if ($body.data.total -ne 1 -or $body.revision -ne $updated) {throw 'Offline edit not found'}
+                        $arguments=@{kind='function';query='outsideChanged'}; 'search'
+                    }
+                    '2.6' {
+                        if ($body.data.total -ne 0 -or $body.coverage.processed -ne 1) {throw 'Unapproved file indexed'}
+                        $arguments=@{node_id=$oldNode;revision=$revision}; 'inspect'
+                    }
+                    '2.7' {
+                        if (!$content.Contains('STALE_REVISION')) {throw 'Old evidence accepted'}
+                        'status'
+                    }
+                    '2.8' {
+                        if ($body.data.scope -ne 'files' -or $body.revision -ne $updated) {throw 'Final state mismatch'}
+                        $answer="PASS $Refresh refreshed subset $updated"
+                        Write-Host $answer
+                    }
+                }
+            } else {
             $action = switch ($step) {
                 0 { 'status' }
                 1 {
@@ -222,6 +319,7 @@ try {
                     if ($pass -eq $passes) { $answer += ' Subsequent edit invalidated this review. Search again before using evidence.' }
                 }
             }
+            }
             if ($action) {
                 $name = $names | Where-Object { $_ -match "veylith.*$action$" } | Select-Object -First 1
                 if (!$name) {throw "Missing tool $action"}
@@ -229,9 +327,9 @@ try {
             $step++
         }
         Send-TestResponse $client $request.model $name $arguments $step
-        if ($step -gt 10) {throw 'Unexpected step'}
+        if ($step -gt $lastStep) {throw 'Unexpected step'}
     }
-    if (!$finished -and $run.HasExited -and $run.ExitCode -eq 0 -and $step -eq 10) { $finished=$true }
+    if (!$finished -and $run.HasExited -and $run.ExitCode -eq 0 -and $step -eq $lastStep) { $finished=$true }
     if (!$finished) {
         Get-Content -LiteralPath $stderr -Tail 4
         Get-Content -LiteralPath $stdout -Tail 3 | ForEach-Object { $_.Substring(0,[Math]::Min($_.Length,400)) }
@@ -253,6 +351,13 @@ try {
     [IO.File]::WriteAllText($agents,$current.Substring(0,$current.Length-$block.Length-4))
     }
     if ([IO.File]::ReadAllText($agents) -cne $original) {throw 'Existing guidance changed'}
+    if (!$WithoutSkill) {
+        [IO.File]::AppendAllText($skillDest,[char]10 + 'User customization')
+        $custom=(Get-FileHash $skillDest).Hash
+        if ((Install-TestSkill) -ne 'conflict') {throw 'Missing skill conflict'}
+        if ((Get-FileHash $skillDest).Hash -ne $custom) {throw 'Edited skill overwritten'}
+        Write-Output 'PASS skill conflict reported, edited file retained'
+    }
     Write-Output 'PASS detached Veylith process and restored original guidance'
     Write-Output 'PASS Rune transport with synthetic provider'
 } finally {

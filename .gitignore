@@ -1,18 +1,25 @@
-# Keep only the project README in Git.
-*.md
+# Keep only the root README, including on case-sensitive filesystems.
 *.[mM][dD]
 !/README.md
 
-# Rust build output, test profiles and coverage
-/target/
+# Rust build output, Windows debug files and release archives
 **/target/
 **/*.rs.bk
 *.pdb
 *.exe
+*.ilk
+*.obj
 *.profraw
 *.profdata
 /coverage/
 /dist/
+/Veylith-*.zip
+/Veylith-*.zip.sha256
+
+# Local evaluation reports and Rune transcripts
+/evidence/
+events.jsonl
+events-*.jsonl
 
 # Local indexes, logs and developer settings
 *.redb
@@ -20,9 +27,12 @@
 *.log
 /.veylith/
 /.opencode/
+/opencode.json
+/opencode.jsonc
 /.codex/
 /.agents/
 /.cache/
+/.vs/
 /.vscode/
 /.idea/
 .env
@@ -31,6 +41,7 @@
 *.key
 *.pfx
 *.tmp
+*.bak
 *.swp
 *~
 .DS_Store

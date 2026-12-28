@@ -545,3 +545,86 @@ fn invalid_calls_do_not_publish_pending_edits() {
     }
     c.eof();
 }
+
+#[test]
+fn unsupported_paths_do_not_invent_resolved_handlers_or_calls() {
+    let mut client = Client::new();
+    client.initialize();
+    let listener = r#"document.getElementById("save").addEventListener("click",onSave);"#;
+    for (case, source, limitation) in [
+        (
+            "module",
+            format!(r#"import {{finish}} from "./lib.js";function onSave(){{finish()}}{listener}"#),
+            "PARTIAL_INDEX",
+        ),
+        (
+            "collection",
+            r#"function onSave(){}document.querySelectorAll(".item").forEach(el=>el.addEventListener("click",onSave));"#.to_owned(),
+            "NO_SUPPORTED_PATH",
+        ),
+        (
+            "nested",
+            format!("function finish(){{}}function run(fn){{fn()}}function relay(cb){{run(cb)}}function onSave(){{relay(finish)}}{listener}"),
+            "FORWARDED_PARAMETER",
+        ),
+    ] {
+        let kind = if case == "module" { "type=module" } else { "" };
+        let html = format!(r#"<button class="item" id="save">Simpan</button><button class="item" id="copy">Salin</button><script {kind} src="profile.js"></script>"#);
+        let root = client.root.path();
+        fs::write(root.join("profile.html"), html).unwrap();
+        fs::write(root.join("profile.js"), source).unwrap();
+        let mut files = vec!["profile.html", "profile.js"];
+        if case == "module" {
+            fs::write(root.join("lib.js"), "export function finish(){}").unwrap();
+            files.push("lib.js");
+        }
+        let index = client.call("index_project", json!({"files":files}));
+        let found = client.call("search", json!({"kind":"selector","query":".item"}));
+        assert_eq!(found["data"]["total"], 2, "{case}");
+        assert_eq!(found["revision"], index["revision"]);
+        let nodes = found["data"]["matches"].as_array().unwrap();
+        assert_eq!(nodes[0]["label"], "Simpan");
+        assert_eq!(nodes[1]["label"], "Salin");
+        let count = if case == "collection" { 2 } else { 1 };
+        for node in &nodes[..count] {
+            let flow = client.call("get_context",json!({
+                "node_id":node["node_id"], "revision":found["revision"], "event":"click", "intent":"event_flow"
+            }));
+            let data = &flow["data"];
+            assert!(data["limitations"].as_array().unwrap().iter().any(|v| v == limitation), "{case}: {data}");
+            let paths = data["paths"].as_array().unwrap();
+            if case == "nested" {
+                assert!(paths.iter().any(|p| p["label"] == "run"));
+                assert!(!paths.iter().any(|p| p["label"] == "finish" && p["edge"]["resolution"] == "resolved"));
+            } else {
+                assert!(paths.is_empty(), "{case}");
+            }
+        }
+    }
+    client.eof();
+}
+
+#[test]
+fn bundle_offsets_keep_byte_evidence_when_a_map_is_present() {
+    let mut client = Client::new();
+    client.initialize();
+    let root = client.root.path();
+    let js = r#"/*💾*/function h(){f()}function f(){}document.getElementById("save").addEventListener("click",h);
+//# sourceMappingURL=profile.js.map"#;
+    fs::write(root.join("profile.js"), js).unwrap();
+    fs::write(root.join("profile.js.map"), r#"{"version":3,"file":"profile.js","names":[],"sources":["original.js","other.js"],"mappings":"mBACE,ACAA"}"#).unwrap();
+    let index = client.call("index_project", json!({}));
+    assert_eq!(index["data"]["processed"], 2);
+    let found = client.call("search", json!({"kind":"selector","query":"#save"}));
+    let flow = client.call("get_context", json!({
+        "node_id":found["data"]["matches"][0]["node_id"], "revision":index["revision"], "event":"click", "intent":"event_flow"
+    }));
+    let edge = &flow["data"]["paths"][2]["edge"];
+    assert_eq!(edge["file"], "profile.js");
+    assert_eq!(edge["relation"], "CALLS");
+    assert_eq!(edge["locator"]["start"], 21);
+    assert_eq!(edge["locator"]["end"], 24);
+    assert_eq!(&js[21..24], "f()");
+    assert_eq!(js[..21].encode_utf16().count(), 19);
+    client.eof();
+}
