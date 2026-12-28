@@ -2,7 +2,6 @@ name: Veylith clean Windows check
 on:
   push:
     branches: ['verify/windows-9b9b97a']
-    paths: ['.github/workflows/verify-clean.yml']
 permissions:
   contents: read
 jobs:
@@ -10,7 +9,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
           ref: 9b9b97af0a7969ef27161554c3bc7a54b3972bb3
