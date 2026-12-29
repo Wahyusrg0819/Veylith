@@ -3,16 +3,30 @@ use crate::{
     graph::{Graph, id},
     source::{self, DENIED, FILE_LIMIT, Result, TOTAL_LIMIT, Workspace},
 };
+use rayon::prelude::*;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) static WORKERS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 << 20)
+        .build()
+        .ok()
+});
 
 mod build;
 pub mod coordinator;
 pub mod disk;
 mod html;
+mod link;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +61,7 @@ struct FileReport {
 #[derive(Clone, Default)]
 pub struct Index {
     pub graph: Graph,
+    pub lookup: crate::search::Lookup,
     pub hashes: BTreeMap<String, String>,
     pub coverage: Coverage,
     pub revision: String,
@@ -64,7 +79,7 @@ impl Index {
         root: &Workspace,
         files: Option<Vec<String>>,
         mappings: &Mappings,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Self> {
         Self::stage(root, None, files, mappings, false, cancelled)?.ok_or("INVALID_INDEX")
     }
@@ -77,7 +92,7 @@ impl Index {
         files: Option<Vec<String>>,
         mappings: &Mappings,
         check_only: bool,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Option<Self>> {
         let full = files.is_none();
         let selected: BTreeSet<String> = match files {
@@ -102,6 +117,47 @@ impl Index {
                 )
                 .collect(),
         };
+        // Verify the whole published scope in one parallel pass. Prior file sizes
+        // cap the reads at the already admitted total. Growth or any mismatch
+        // goes through normal ordered budget checks and incremental invalidation.
+        let mut changed_only = None;
+        if let Some(old) = previous
+            && old.scope.is_none() == full
+            && old.mappings == *mappings
+            && old.coverage.failed == 0
+            && old.hashes.len() == selected.len()
+            && selected.iter().eq(old.hashes.keys())
+            && let Some(pool) = &*WORKERS
+            && selected.len() > 1
+        {
+            let entries: Vec<_> = old.hashes.iter().collect();
+            let changed: BTreeSet<String> = pool.install(|| {
+                entries
+                    .par_iter()
+                    .filter_map(|&(file, hash)| {
+                        let same = old.reports.get(file).is_some_and(|r| {
+                            root.read_checked(file, r.bytes, &cancelled)
+                                .is_ok_and(|s| s.hash == *hash)
+                        });
+                        (!same).then(|| file.clone())
+                    })
+                    .collect()
+            });
+            if cancelled() {
+                return Err("CANCELLED");
+            }
+            if changed.is_empty() {
+                return Ok(None);
+            }
+            // Reuse verified facts only when admission cannot change. If a file grows
+            // above the remaining budget we must preserve ordinary file ordering.
+            if old.reports.values().map(|r| r.bytes).sum::<u64>()
+                + (changed.len() as u64 * FILE_LIMIT)
+                <= TOTAL_LIMIT
+            {
+                changed_only = Some(changed);
+            }
+        }
         let mut paths = selected.clone();
         if !full && let Some(old) = previous {
             paths.extend(old.reports.keys().cloned());
@@ -119,7 +175,7 @@ impl Index {
                 || !page.ends_with(".html")
                 || src.is_empty()
                 || !source::allowed(target)
-                || !target.ends_with(".js")
+                || !source::script(target)
                 || (!full && (!paths.contains(page) || !paths.contains(target)))
             {
                 return Err(DENIED);
@@ -130,6 +186,7 @@ impl Index {
             mappings: mappings.clone(),
             ..Self::default()
         };
+        let selected = changed_only.unwrap_or(selected);
         let mut dirty = BTreeSet::new();
         let mut remaining = TOTAL_LIMIT;
         if let Some(old) = previous {
@@ -154,34 +211,70 @@ impl Index {
             }
         }
 
-        for file in &selected {
-            if cancelled() {
-                return Err("CANCELLED");
-            }
-            let mut report = FileReport::default();
-            match root.read_checked(file, remaining, &cancelled) {
-                Ok(snap) => {
-                    report.bytes = snap.text.len() as u64;
-                    remaining -= report.bytes;
-                    index.hashes.insert(file.clone(), snap.hash);
+        // Only schedule parallel reads when even worst-case files fit the byte budget.
+        // Preserve deterministic admission order and release each snapshot after parsing.
+        let files: Vec<_> = selected.iter().collect();
+        let mut parsed = BTreeMap::new();
+        let mut at = 0;
+        while at < files.len() {
+            let count = ((remaining / FILE_LIMIT) as usize)
+                .clamp(1, 4)
+                .min(files.len() - at);
+            let batch = &files[at..at + count];
+            at += count;
+            let process = |file: &&String| {
+                if cancelled() {
+                    return Err("CANCELLED");
                 }
-                Err(code @ (DENIED | "CANCELLED")) => return Err(code),
-                Err(code) => {
-                    report.error = Some(code.into());
-                    report.coverage.failed = 1;
-                    report.coverage.issue(file, code);
+                let snap = root.read_checked(file, remaining, &cancelled)?;
+                let changed = previous.and_then(|i| i.hashes.get(*file)) != Some(&snap.hash);
+                let js = if changed && !check_only && source::script(file) {
+                    let mut graph = Graph::default();
+                    let source = id(&[file, &snap.hash]);
+                    let unit = analysis::javascript_at(
+                        &mut graph, &source, file, &snap.text, 0, &cancelled,
+                    );
+                    graph.incoming.clear();
+                    graph.outgoing.clear();
+                    Some((graph, unit))
+                } else {
+                    None
+                };
+                Ok((snap.text.len() as u64, snap.hash, js))
+            };
+            let results: Vec<_> = match &*WORKERS {
+                Some(pool) if count > 1 => pool.install(|| batch.par_iter().map(process).collect()),
+                _ => batch.iter().map(process).collect(),
+            };
+            for (&file, result) in batch.iter().zip(results) {
+                let mut report = FileReport::default();
+                match result {
+                    Ok((bytes, hash, js)) => {
+                        report.bytes = bytes;
+                        remaining -= bytes;
+                        index.hashes.insert(file.clone(), hash);
+                        if let Some(js) = js {
+                            parsed.insert(file.clone(), js);
+                        }
+                    }
+                    Err(code @ (DENIED | "CANCELLED")) => return Err(code),
+                    Err(code) => {
+                        report.error = Some(code.into());
+                        report.coverage.failed = 1;
+                        report.coverage.issue(file, code);
+                    }
                 }
+                if previous.is_none_or(|old| {
+                    old.hashes.get(file) != index.hashes.get(file)
+                        || old
+                            .reports
+                            .get(file)
+                            .is_none_or(|prior| prior.error != report.error)
+                }) {
+                    dirty.insert(file.clone());
+                }
+                index.reports.insert(file.clone(), report);
             }
-            if previous.is_none_or(|old| {
-                old.hashes.get(file) != index.hashes.get(file)
-                    || old
-                        .reports
-                        .get(file)
-                        .is_none_or(|prior| prior.error != report.error)
-            }) {
-                dirty.insert(file.clone());
-            }
-            index.reports.insert(file.clone(), report);
         }
         let mut reused_nodes = BTreeMap::<&str, Vec<_>>::new();
         if let Some(old) = previous {
@@ -258,10 +351,10 @@ impl Index {
                     .or_else(|| previous?.reports.get(&file).cloned())
                     .ok_or("INVALID_INDEX")?;
                 if report.error.is_none() {
-                    let snap = index.verified_checked(root, &file, &cancelled)?;
-                    let source = id(&[&file, &snap.hash]);
+                    let source = id(&[&file, &index.hashes[&file]]);
                     index.recalculated.push(file.clone());
                     if source::build_report(&file) {
+                        let snap = index.verified_checked(root, &file, &cancelled)?;
                         match build::parse(&file, &source, &snap.text, &cancelled) {
                             Ok(graph) => {
                                 if !graph.diagnostics.is_empty() {
@@ -280,16 +373,15 @@ impl Index {
                                 index.coverage.issue(&file, code);
                             }
                         }
-                    } else if file.ends_with(".js") {
-                        match analysis::javascript_at(
-                            &mut index.graph,
-                            &source,
-                            &file,
-                            &snap.text,
-                            0,
-                            &cancelled,
-                        ) {
+                    } else if source::script(&file) {
+                        let (graph, unit) = parsed.remove(&file).ok_or("INVALID_INDEX")?;
+                        match unit {
                             Ok(unit) => {
+                                index.graph.nodes.extend(graph.nodes);
+                                index.graph.diagnostics.extend(graph.diagnostics);
+                                for edge in graph.edges {
+                                    index.graph.push_edge(edge);
+                                }
                                 if unit.incomplete {
                                     index.coverage.issue(&file, "UNRESOLVED_BINDING");
                                 }
@@ -297,11 +389,19 @@ impl Index {
                             }
                             Err("CANCELLED") => return Err("CANCELLED"),
                             Err(code) => {
+                                // Even when parsing fails, keep the approved bytes searchable.
+                                // No structural edges originate from a failed unit.
+                                let range = [0, report.bytes as u32];
+                                index
+                                    .graph
+                                    .add(&source, &file, "unit", &file, range.into(), None);
+                                index.graph.unresolved(&file, &source, range, code);
                                 index.coverage.failed = 1;
                                 index.coverage.issue(&file, code);
                             }
                         }
                     } else {
+                        let snap = index.verified_checked(root, &file, &cancelled)?;
                         index.page(&file, &source, &snap.text, &units, mappings, &cancelled)?;
                     }
                     if cancelled() {
@@ -329,7 +429,9 @@ impl Index {
         }
         index.coverage = total;
         index.units = units;
+        index.link(&cancelled)?;
         index.graph.validate()?;
+        index.lookup = crate::search::Lookup::build(&index.graph);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "CLOCK_ERROR")?

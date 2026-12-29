@@ -1,4 +1,5 @@
-//! Only the two build reports supply facts. Their asset names are never opened.
+//! Explicit local build reports supply facts. Their asset names are never opened.
+mod adapters;
 use crate::{
     graph::{Diagnostic, Evidence, Graph, Locator, id},
     source::{Result, chunk_name},
@@ -14,6 +15,7 @@ const MAX_LINKS: usize = 50_000;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ViteChunk {
+    #[serde(alias = "fileName")]
     file: String,
     #[serde(default)]
     imports: Vec<String>,
@@ -83,10 +85,28 @@ pub(super) fn parse(
         cancelled,
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if file.ends_with("stats.json") {
-        report.webpack(serde_json::from_str(text).map_err(|_| INVALID)?)?;
-    } else {
-        report.vite(serde_json::from_str(text).map_err(|_| INVALID)?)?;
+    match file.rsplit('/').next().ok_or(INVALID)? {
+        name if crate::source::source_map(name) => {
+            let map = oxc_sourcemap::SourceMap::from_json_string(text).map_err(|_| INVALID)?;
+            if map
+                .get_file()
+                .is_some_and(|f| Some(f) != name.strip_suffix(".map"))
+            {
+                return Err(INVALID);
+            }
+        }
+        "webpack-stats.json" | "rspack-stats.json" | "stats.json" => {
+            report.webpack(serde_json::from_str(text).map_err(|_| INVALID)?)?
+        }
+        "esbuild-meta.json" | "esbuild-metafile.json" | "metafile.json" => {
+            report.esbuild(serde_json::from_str(text).map_err(|_| INVALID)?)?
+        }
+        "build-manifest.json" | "app-build-manifest.json" => {
+            report.next(serde_json::from_str(text).map_err(|_| INVALID)?)?
+        }
+        "parcel-bundles.json" => report.parcel(serde_json::from_str(text).map_err(|_| INVALID)?)?,
+        "rollup-bundle.json" => report.rollup(serde_json::from_str(text).map_err(|_| INVALID)?)?,
+        _ => report.vite(serde_json::from_str(text).map_err(|_| INVALID)?)?,
     }
     Ok(report.graph)
 }

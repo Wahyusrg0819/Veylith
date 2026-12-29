@@ -28,7 +28,7 @@ struct StatusArgs {
 #[serde(deny_unknown_fields)]
 struct IndexArgs {
     mode: Option<String>,
-    /// Explicit files can include .vite/manifest.json, vite-manifest.json or webpack-stats.json (stats.json).
+    /// Explicit files can also include supported build reports and JS source maps.
     files: Option<Vec<String>>,
     #[serde(default)]
     mappings: Option<Vec<Mapping>>,
@@ -45,7 +45,7 @@ struct Mapping {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
-    /// element, selector, function, symbol, text, file or chunk (emitted asset name).
+    /// element, selector, function, symbol, text (label), file, chunk, route, component, literal or regex (source).
     kind: String,
     query: String,
     page_id: Option<String>,
@@ -295,7 +295,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Index approved local HTML and JS. Opt in to Vite manifests or Webpack stats by listing their root-relative paths in files. Build metadata never grants access to referenced assets."
+        description = "Index approved local HTML and JS. Explicit files may include Vite, Webpack, Rspack, esbuild, Rollup, Next.js or Parcel reports. Build metadata never grants access to referenced assets."
     )]
     async fn index_project(
         &self,
@@ -359,11 +359,30 @@ impl Server {
         data["processed"] = json!(index.coverage.processed);
         data["skipped"] = json!(index.coverage.skipped);
         data["failed"] = json!(index.coverage.failed);
+        data["chunks"] = json!(
+            index
+                .graph
+                .nodes
+                .values()
+                .filter(|n| n.kind == "chunk")
+                .count()
+        );
+        data["chunk_links"] = json!(
+            index
+                .graph
+                .edges
+                .iter()
+                .filter(|e| matches!(
+                    e.relation.as_str(),
+                    "IMPORTS" | "DYNAMIC_IMPORT" | "CHUNK_CHILD"
+                ))
+                .count()
+        );
         self.respond(Some(&index), Ok(data))
     }
 
     #[tool(
-        description = "Find indexed nodes by element label, selector, function, symbol, text, file or chunk. Chunk queries match emitted names in explicit build reports."
+        description = "Find nodes by element, selector, function, symbol, text (label), file, chunk, route or component. Use * to list all chunks, routes or components. Use literal or regex to search indexed HTML/JS source for byte ranges, including minified files."
     )]
     async fn search(
         &self,
@@ -372,7 +391,17 @@ impl Server {
     ) -> Response {
         if !matches!(
             args.kind.as_str(),
-            "element" | "selector" | "function" | "symbol" | "text" | "file" | "chunk"
+            "element"
+                | "selector"
+                | "function"
+                | "symbol"
+                | "text"
+                | "file"
+                | "chunk"
+                | "literal"
+                | "regex"
+                | "route"
+                | "component"
         ) {
             return self.failure("UNSUPPORTED_KIND").await;
         }
@@ -485,7 +514,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Trace incoming or outgoing relationships. Depth counts calls or build dependencies. For chunks filter by IMPORTS, DYNAMIC_IMPORT or CHUNK_CHILD. Runtime execution remains unknown."
+        description = "Trace incoming or outgoing relationships. Depth counts calls or build dependencies. Filter by IMPORTS, DYNAMIC_IMPORT, CHUNK_CHILD, ROUTE_CHUNK, ROUTE_COMPONENT or LAZY_CHUNK. Runtime execution remains unknown."
     )]
     async fn relationships(
         &self,
@@ -518,6 +547,9 @@ impl Server {
                             | "IMPORTS"
                             | "DYNAMIC_IMPORT"
                             | "CHUNK_CHILD"
+                            | "ROUTE_CHUNK"
+                            | "ROUTE_COMPONENT"
+                            | "LAZY_CHUNK"
                             | "SELECTS"
                     )
                 })

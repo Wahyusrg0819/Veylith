@@ -127,10 +127,9 @@ fn process_exit_during_transaction() {
         let root = Workspace::open(Path::new(&path)).unwrap();
         let disk = Store::open(&root, Path::new(&base)).unwrap();
         let new = Index::build(&root, None, &Mappings::new(), || false).unwrap();
-        let calls = std::cell::Cell::new(0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let _ = disk.publish(&root, &new, || {
-            calls.set(calls.get() + 1);
-            if calls.get() == 5 {
+            if calls.fetch_add(1, Ordering::SeqCst) == 4 {
                 std::process::exit(91)
             }
             false

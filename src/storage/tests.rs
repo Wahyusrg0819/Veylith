@@ -48,11 +48,11 @@ fn durable_snapshot_lock_and_rollback() {
     fs::write(dir.path().join("profile.js"), "function replacement(){}").unwrap();
     assert_eq!(disk.publish(&root, &index, || false), Err("STALE_SOURCE"));
     let changed = Index::build(&root, None, &Mappings::new(), || false).unwrap();
-    let polls = std::cell::Cell::new(0);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let polls = AtomicUsize::new(0);
     assert_eq!(
         disk.publish(&root, &changed, || {
-            polls.set(polls.get() + 1);
-            polls.get() > 10
+            polls.fetch_add(1, Ordering::Relaxed) >= 10
         }),
         Err("CANCELLED")
     );
@@ -739,37 +739,253 @@ fn cancellation_boundaries_and_invalid_evidence_preserve_the_snapshot() {
         format!("/*{}*/function next(){{}}", "x".repeat(600_000)),
     )
     .unwrap();
-    let calls = std::cell::Cell::new(0);
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let calls = AtomicUsize::new(0);
     let poll = || {
-        calls.set(calls.get() + 1);
+        calls.fetch_add(1, Relaxed);
         false
     };
     let mut next = Index::build(&root, None, &Mappings::new(), poll).unwrap();
-    let total = calls.get();
+    let total = calls.load(Relaxed);
     assert!(total >= 8);
     for stop in [4, total - 2, total] {
-        calls.set(0);
+        calls.store(0, Relaxed);
         assert_eq!(
             Index::build(&root, None, &Mappings::new(), || {
                 poll();
-                calls.get() >= stop
+                calls.load(Relaxed) >= stop
             })
             .err(),
             Some("CANCELLED")
         );
     }
-    calls.set(0);
+    calls.store(0, Relaxed);
     disk.publish(&root, &next, poll).unwrap();
-    let count = calls.get();
-    calls.set(0);
+    let count = calls.load(Relaxed);
+    calls.store(0, Relaxed);
     let published = next.revision.clone();
     next.revision = "cancelled".into();
     assert_eq!(
         disk.publish(&root, &next, || {
             poll();
-            calls.get() >= count
+            calls.load(Relaxed) >= count
         }),
         Err("CANCELLED")
     );
     assert_eq!(disk.load().unwrap().unwrap().revision, published);
+}
+
+#[test]
+fn no_manifest_runtime_candidates_use_registered_chunks_only() {
+    let (dir, root, first) = fixture(&[
+        (
+            "main.js",
+            r#"(self.webpackChunk_N_E=self.webpackChunk_N_E||[]).push([[1],{1:(a,b,r)=>{r.e(42);other.e(42);function x(r){r.e(42)}}}]);"#,
+        ),
+        (
+            "feature.js",
+            r#"(self.webpackChunk_N_E=self.webpackChunk_N_E||[]).push([[42],{}]);"#,
+        ),
+        (
+            "unrelated.js",
+            r#"(self.webpackChunk_D=self.webpackChunk_D||[]).push([[42],{}]);"#,
+        ),
+        (
+            "turbo.js",
+            r#"(globalThis.TURBOPACK=globalThis.TURBOPACK||[]).push(["static/main.js",{},{otherChunks:["static/chunks/dep.js"]}])"#,
+        ),
+        (
+            "turbo-dep.js",
+            r#"globalThis.TURBOPACK.push(["static/chunks/dep.js",{}])"#,
+        ),
+        ("parcel.js", r#"parcelRequire123.load("./feature.js")"#),
+        (
+            "c.cjs",
+            r#"require("./feature.js");function x(require){require("./other.js")}"#,
+        ),
+        (
+            "noise.js",
+            r#"/*import("./feature.js")*/const x='import("./feature.js")';a.e(42)"#,
+        ),
+    ]);
+    assert_eq!(first.coverage.failed, 0);
+    let candidates: Vec<_> = first
+        .graph
+        .edges
+        .iter()
+        .filter(|e| e.resolution == "candidate")
+        .collect();
+    assert_eq!(candidates.len(), 4, "{candidates:?}");
+    for (file, target) in [
+        ("main.js", "feature.js"),
+        ("turbo.js", "turbo-dep.js"),
+        ("parcel.js", "feature.js"),
+        ("c.cjs", "feature.js"),
+    ] {
+        let edge = candidates.iter().find(|e| e.file == file).unwrap();
+        assert_eq!(first.graph.nodes[&edge.to].file, target);
+        assert!(matches!(edge.locator, Locator::ByteRange { .. }));
+    }
+    fs::write(
+        dir.path().join("duplicate.js"),
+        "self.webpackChunk_N_E.push([[42],{}])",
+    )
+    .unwrap();
+    let next = Index::stage(&root, Some(&first), None, &Mappings::new(), false, || false)
+        .unwrap()
+        .unwrap();
+    assert!(!next.graph.edges.iter().any(|e| e.rule == "webpack_ensure"));
+    assert_eq!(next.coverage.skipped, 1);
+    assert_same_facts(
+        &next,
+        &Index::build(&root, None, &Mappings::new(), || false).unwrap(),
+    );
+}
+
+#[test]
+fn framework_loader_paths_are_candidates_and_do_not_invent_components() {
+    let (_, _, index) = fixture(&[
+        (
+            "routes.js",
+            r#"const A=React.lazy(()=>import("./a.js")),B=defineAsyncComponent(()=>import("./a.js")),C=dynamic(()=>import("./a.js"));const routes=[{path:"/one",Component:A},{path:"/two",component:B},{path:"/three",loadComponent:()=>import("./a.js").then(m=>m.View)},{path:"/four",lazy:()=>import("./a.js")},{path:"/ambiguous",component:()=>flag?import("./a.js"):import("./b.js")}]"#,
+        ),
+        ("a.js", "export function View(){}"),
+        ("b.js", ""),
+    ]);
+    let edges = &index.graph.edges;
+    assert_eq!(
+        edges
+            .iter()
+            .filter(|e| e.relation == "ROUTE_COMPONENT")
+            .count(),
+        4
+    );
+    assert_eq!(
+        edges.iter().filter(|e| e.relation == "LAZY_CHUNK").count(),
+        5
+    );
+    assert!(
+        edges
+            .iter()
+            .filter(|e| matches!(e.relation.as_str(), "ROUTE_COMPONENT" | "LAZY_CHUNK"))
+            .all(|e| e.resolution == "candidate")
+    );
+    assert!(
+        !index
+            .graph
+            .nodes
+            .values()
+            .any(|n| n.kind == "route" && n.label == "/ambiguous")
+    );
+}
+
+#[test]
+fn computed_and_out_of_scope_imports_are_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.js"),r#"import{f}from"./dep.js";function x(f){f()}function y(){f()}import(`./${page}.js`);import("https://example.invalid/a.js");import("../b.js")"#).unwrap();
+    fs::write(dir.path().join("dep.js"), "export function f(){}").unwrap();
+    let root = Workspace::open(dir.path()).unwrap();
+    let index = Index::build(
+        &root,
+        Some(vec!["main.js".into()]),
+        &Mappings::new(),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(index.hashes.len(), 1);
+    assert_eq!(index.coverage.skipped, 4);
+    assert!(
+        index
+            .graph
+            .edges
+            .iter()
+            .all(|e| !matches!(e.relation.as_str(), "IMPORTS" | "DYNAMIC_IMPORT" | "CALLS"))
+    );
+    let expanded = Index::stage(
+        &root,
+        Some(&index),
+        Some(vec!["dep.js".into()]),
+        &Mappings::new(),
+        false,
+        || false,
+    )
+    .unwrap()
+    .unwrap();
+    let calls: Vec<_> = expanded
+        .graph
+        .edges
+        .iter()
+        .filter(|e| e.rule == "esm_binding")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(expanded.graph.nodes[&calls[0].from].label, "y");
+    assert_eq!(expanded.coverage.skipped, 3);
+}
+
+#[test]
+fn label_indexes_match_scan_for_short_unicode_and_repeated_trigrams() {
+    let (_dir, root, index) = fixture(&[(
+        "test.js",
+        "function AAAAAA(){}function Über(){}function über2(){}",
+    )]);
+    for query in ["a", "aa", "aaaa", "über", "ÜB", "notThere"] {
+        let n = index
+            .graph
+            .nodes
+            .values()
+            .filter(|n| n.label.to_lowercase().contains(&query.to_lowercase()))
+            .count();
+        assert_eq!(
+            index.search(&root, "text", query, None, 10).unwrap()["total"],
+            n
+        );
+    }
+    assert_eq!(
+        index.search(&root, "symbol", "Über", None, 10).unwrap()["total"],
+        1
+    );
+    assert_eq!(
+        index.search(&root, "symbol", "über", None, 10).unwrap()["total"],
+        0
+    );
+}
+
+#[test]
+fn all_499_dynamic_imports_have_the_expected_target_and_byte_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scripts = BTreeMap::new();
+    for i in 0..500 {
+        let file = format!("app{i}.js");
+        let mut text = format!("function click{i}(){{return {i}}}");
+        if i < 499 {
+            text.push_str(&format!(r#";import("./app{}.js")"#, i + 1));
+        }
+        fs::write(dir.path().join(&file), &text).unwrap();
+        scripts.insert(file, text);
+    }
+    let root = Workspace::open(dir.path()).unwrap();
+    let index = Index::build(&root, None, &Mappings::new(), || false).unwrap();
+    assert_eq!(index.coverage.processed, 500);
+    assert_eq!(index.coverage.skipped, 0);
+    let mut remaining: BTreeSet<_> = (0..499).map(|i| format!("app{i}.js")).collect();
+    for edge in index
+        .graph
+        .edges
+        .iter()
+        .filter(|e| e.relation == "DYNAMIC_IMPORT")
+    {
+        let from = &index.graph.nodes[&edge.from].file;
+        let to = &index.graph.nodes[&edge.to].file;
+        assert_eq!(&edge.file, from);
+        assert!(remaining.remove(from));
+        let Locator::ByteRange { start, end } = edge.locator else {
+            panic!("missing range")
+        };
+        assert_eq!(
+            &scripts[from][start as usize..end as usize],
+            format!(r#"import("./{to}")"#)
+        );
+        assert_eq!(edge.resolution, "resolved");
+    }
+    assert!(remaining.is_empty());
 }

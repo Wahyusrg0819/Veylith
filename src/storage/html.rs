@@ -112,7 +112,8 @@ impl Index {
                 if matches!(
                     mime.as_str(),
                     "" | "text/javascript" | "application/javascript"
-                ) {
+                ) || (mime == "module" && el.attr("src").is_some())
+                {
                     scripts.push((order, el, locator.clone()));
                 } else if mime == "module" {
                     self.coverage.skipped += 1;
@@ -248,11 +249,16 @@ impl Index {
                 }
                 (file, inline.0.as_str(), &inline.1, "classic_inline")
             };
-            for (name, function) in &unit.globals {
-                globals
-                    .entry(name.clone())
-                    .or_default()
-                    .push(function.clone());
+            let is_module = el
+                .attr("type")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("module"));
+            if !is_module {
+                for (name, function) in &unit.globals {
+                    globals
+                        .entry(name.clone())
+                        .or_default()
+                        .push(function.clone());
+                }
             }
             self.graph.connect(
                 page,

@@ -124,7 +124,7 @@ impl Coordinator {
     pub async fn run(
         self: &Arc<Self>,
         request: Option<Plan>,
-        cancelled: impl Fn() -> bool + Send + 'static,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Publication> {
         if cancelled() || self.stopping.load(Ordering::Acquire) {
             return Err("CANCELLED");

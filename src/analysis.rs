@@ -1,3 +1,4 @@
+pub mod modules;
 use crate::{
     graph::{Evidence, Graph, Guard, Range, id},
     source::Result,
@@ -27,6 +28,7 @@ pub struct Listener {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Unit {
+    pub module: modules::Module,
     pub listeners: Vec<Listener>,
     pub incomplete: bool,
     pub globals: Vec<(String, String)>,
@@ -58,6 +60,8 @@ struct Facts<'s, 'a> {
     functions: Vec<FunctionInfo>,
     owners: Vec<Range>,
     calls: Vec<Site<'a>>,
+    dynamic: Vec<(&'a ImportExpression<'a>, Vec<Guard>)>,
+    routes: Vec<&'a ObjectExpression<'a>>,
     properties: Vec<Property<'a>>,
     guards: Vec<(Option<Range>, Guard)>,
     declarations: HashMap<SymbolId, Range>,
@@ -223,6 +227,15 @@ impl<'a> Visit<'a> for Facts<'_, 'a> {
                     });
                 }
             }
+            AstKind::ObjectExpression(o)
+                if o.properties.iter().any(|p| {
+                    matches!(p,
+                ObjectPropertyKind::ObjectProperty(p) if p.key.is_specific_static_name("path"))
+                }) =>
+            {
+                self.routes.push(o)
+            }
+            AstKind::ImportExpression(expr) => self.dynamic.push((expr, self.active_guards())),
             AstKind::CallExpression(call) => {
                 self.calls.push(Site {
                     owner: self.owners.last().copied(),
@@ -377,7 +390,16 @@ pub fn javascript_at(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Unit> {
     let arena = Allocator::default();
-    let parsed = Source::from_str(text, SourceType::script(), &arena).parse();
+    let mode = if file.ends_with(".html") {
+        SourceType::script()
+    } else if file.ends_with(".mjs") {
+        SourceType::mjs()
+    } else if file.ends_with(".cjs") {
+        SourceType::cjs()
+    } else {
+        SourceType::unambiguous()
+    };
+    let parsed = Source::from_str(text, mode, &arena).parse();
     if !parsed.diagnostics.is_empty() {
         return Err("PARSE_FAILED");
     }
@@ -394,6 +416,8 @@ pub fn javascript_at(
         functions: vec![],
         owners: vec![],
         calls: vec![],
+        dynamic: vec![],
+        routes: vec![],
         properties: vec![],
         guards: vec![],
         declarations: HashMap::new(),
@@ -455,6 +479,21 @@ pub fn javascript_at(
         nodes.insert(function.span, key);
     }
 
+    let (mut module, imports) = if crate::source::script(file) {
+        graph.add(
+            source,
+            file,
+            "chunk",
+            file,
+            [0, text.len() as u32].into(),
+            None,
+        );
+        let (mut module, imports) = facts.module(&parsed.program, &nodes);
+        facts.lazy_components(&mut module, graph, source, file);
+        (module, imports)
+    } else {
+        Default::default()
+    };
     let mut listeners = vec![];
     let mut globals = vec![];
     for (symbol, span) in &facts.declarations {
@@ -466,6 +505,9 @@ pub fn javascript_at(
         {
             globals.push((facts.scope.symbol_name(*symbol).to_owned(), node.clone()));
         }
+    }
+    if parsed.program.source_type.is_module() {
+        globals.clear();
     }
     globals.sort();
     let mut suppliers: HashMap<(Range, usize), Vec<usize>> = HashMap::new();
@@ -481,6 +523,18 @@ pub fn javascript_at(
             .map_or(source, String::as_str);
         let call = site.call;
         let span = facts.span(call.span);
+        if !imports.is_empty()
+            && let Some((path, name)) = facts.imported(&call.callee, &imports)
+        {
+            module.calls.push(modules::ImportedCall {
+                owner: owner.into(),
+                path,
+                name,
+                span,
+                guards: site.guards.clone(),
+            });
+            continue;
+        }
         if let Expression::StaticMemberExpression(m) = &call.callee {
             match m.property.name.as_str() {
                 "addEventListener" => {
@@ -617,6 +671,7 @@ pub fn javascript_at(
         }
     }
     Ok(Unit {
+        module,
         listeners,
         globals,
         incomplete: graph.diagnostics.len() != baseline,

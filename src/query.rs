@@ -126,6 +126,9 @@ impl Graph {
                             | "IMPORTS"
                             | "DYNAMIC_IMPORT"
                             | "CHUNK_CHILD"
+                            | "ROUTE_CHUNK"
+                            | "ROUTE_COMPONENT"
+                            | "LAZY_CHUNK"
                     )
                 };
                 if !included {
@@ -163,7 +166,14 @@ impl Graph {
                 let dest = self.nodes.get(target_id).ok_or("INVALID_GRAPH")?;
                 let cost = usize::from(matches!(
                     edge.relation.as_str(),
-                    "CALLS" | "MAY_CALL" | "IMPORTS" | "DYNAMIC_IMPORT" | "CHUNK_CHILD"
+                    "CALLS"
+                        | "MAY_CALL"
+                        | "IMPORTS"
+                        | "DYNAMIC_IMPORT"
+                        | "CHUNK_CHILD"
+                        | "ROUTE_CHUNK"
+                        | "ROUTE_COMPONENT"
+                        | "LAZY_CHUNK"
                 ));
                 let depth = path.depth + cost;
                 if depth > query.depth {
@@ -186,7 +196,7 @@ impl Graph {
                 if path.ancestor && edge.relation == "HAS_LISTENER" {
                     shown["position"] = json!("ancestor");
                 }
-                result.push(json!({"node_id":target_id,"label":dest.label,"depth":depth,
+                result.push(json!({"node_id":target_id,"label":dest.label,"file":dest.file,"depth":depth,
                     "path":evidence,"edge":shown,"cycle":cycle,"propagation_candidate":path.ancestor}));
                 if cycle {
                     truncated = true;

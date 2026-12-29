@@ -2,6 +2,7 @@ mod analysis;
 mod context;
 mod graph;
 mod query;
+mod search;
 mod source;
 mod storage;
 mod transport;

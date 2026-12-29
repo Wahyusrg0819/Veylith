@@ -102,7 +102,7 @@ impl Client {
         assert!(result.to_string().len() <= 8192);
         let body: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(body["schema_version"], "1.1");
+        assert_eq!(body["schema_version"], "1.2");
         assert_eq!(body["revision"], result["structuredContent"]["revision"]);
         assert!(!body.to_string().contains("Users\\"));
         body
@@ -615,7 +615,7 @@ fn unsupported_paths_do_not_invent_resolved_handlers_or_calls() {
     let listener = r#"document.getElementById("save").addEventListener("click",onSave);"#;
     for (case, source, limitation) in [
         (
-            "module",
+            "missing_module",
             format!(r#"import {{finish}} from "./lib.js";function onSave(){{finish()}}{listener}"#),
             "PARTIAL_INDEX",
         ),
@@ -630,16 +630,12 @@ fn unsupported_paths_do_not_invent_resolved_handlers_or_calls() {
             "FORWARDED_PARAMETER",
         ),
     ] {
-        let kind = if case == "module" { "type=module" } else { "" };
-        let html = format!(r#"<button class="item" id="save">Simpan</button><button class="item" id="copy">Salin</button><script {kind} src="profile.js"></script>"#);
+        let kind = if case == "missing_module" { "type=module src=missing.js" } else { "src=profile.js" };
+        let html = format!(r#"<button class="item" id="save">Simpan</button><button class="item" id="copy">Salin</button><script {kind}></script>"#);
         let root = client.root.path();
         fs::write(root.join("profile.html"), html).unwrap();
         fs::write(root.join("profile.js"), source).unwrap();
-        let mut files = vec!["profile.html", "profile.js"];
-        if case == "module" {
-            fs::write(root.join("lib.js"), "export function finish(){}").unwrap();
-            files.push("lib.js");
-        }
+        let files = ["profile.html", "profile.js"];
         let index = client.call("index_project", json!({"files":files}));
         let found = client.call("search", json!({"kind":"selector","query":".item"}));
         assert_eq!(found["data"]["total"], 2, "{case}");
@@ -835,6 +831,181 @@ fn webpack_separates_build_topology_from_import_reasons() {
     assert_eq!(
         c.call("search", json!({"kind":"chunk","query":"app"}))["data"]["total"],
         0
+    );
+    c.eof();
+}
+
+#[test]
+fn minified_esm_and_reexports_relink_after_an_edit_and_restart() {
+    let mut c = Client::new();
+    c.initialize();
+    let js = r#"import{f as a}from"./bridge.mjs";import*as b from"./dep.js";function h(){if(ok)a();b.f();import("./lazy.js")}document.getElementById("save").addEventListener("click",h)"#;
+    let root = c.root.clone();
+    for (file, text) in [
+        (
+            "profile.html",
+            r#"<button id="save">Save</button><script type=module src="profile.js"></script>"#,
+        ),
+        ("profile.js", js),
+        ("bridge.mjs", r#"export{f}from"./dep.js""#),
+        ("dep.js", "const finish=()=>{};export{finish as f}"),
+        ("lazy.js", "export default function load(){}"),
+    ] {
+        fs::write(root.path().join(file), text).unwrap();
+    }
+    let index = c.call(
+        "index_project",
+        json!({"files":["profile.html","profile.js","bridge.mjs","dep.js","lazy.js"]}),
+    );
+    assert_eq!(index["data"]["failed"], 0, "{index}");
+    assert_eq!(index["data"]["skipped"], 0, "{index}");
+    let btn = c.call("search", json!({"kind":"selector","query":"#save"}));
+    let flow=c.call("get_context",json!({"node_id":btn["data"]["matches"][0]["node_id"],"revision":btn["revision"],"intent":"event_flow","event":"click"}));
+    let calls: Vec<_> = flow["data"]["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["edge"]["rule"] == "esm_binding")
+        .collect();
+    assert_eq!(calls.len(), 2, "{flow}");
+    assert!(calls.iter().all(|p| p["label"] == "finish"));
+    assert!(
+        calls
+            .iter()
+            .any(|p| !p["edge"]["guards"].as_array().unwrap().is_empty())
+    );
+    let entry = c.call("search", json!({"kind":"chunk","query":"profile.js"}));
+    let rel = json!({"node_id":entry["data"]["matches"][0]["node_id"],"revision":entry["revision"],"direction":"outgoing"});
+    let graph = c.call("relationships", rel.clone());
+    assert_eq!(
+        graph["data"]["paths"].as_array().unwrap().len(),
+        4,
+        "{graph}"
+    );
+    c.restart(false);
+    assert_eq!(graph["data"], c.call("relationships", rel.clone())["data"]);
+    fs::write(root.path().join("dep.js"), "export const f=()=>42").unwrap();
+    let changed = c.call("search", json!({"kind":"function","query":"h"}));
+    assert_ne!(changed["revision"], entry["revision"]);
+    assert_eq!(
+        c.call("relationships", rel)["data"]["code"],
+        "STALE_REVISION"
+    );
+    let edges=c.call("relationships",json!({"node_id":changed["data"]["matches"][0]["node_id"],"revision":changed["revision"],"direction":"outgoing","types":["CALLS"]}));
+    assert_eq!(edges["data"]["paths"][0]["label"], "f", "{edges}");
+    c.eof();
+}
+
+#[test]
+fn native_source_search_returns_ranges_and_keeps_approved_scope() {
+    let mut c = Client::new();
+    c.initialize();
+    let text = "\u{feff}/*💾*/function a(){return 'a.b'}\r\nfunction b(){return 'a.b'}";
+    fs::write(c.root.path().join("profile.js"), text).unwrap();
+    fs::write(c.root.path().join("other.js"), "const other='a.b'").unwrap();
+    c.call("index_project", json!({"files":["profile.js"]}));
+    let mut args = json!({"kind":"literal","query":"a.b","limit":1});
+    let result = c.call("search", args.clone());
+    assert_eq!(result["data"]["total"], 2, "{result}");
+    args["cursor"] = result["next_cursor"].clone();
+    let second = c.call("search", args.clone());
+    for (i, hit) in [&result, &second].iter().enumerate() {
+        let m = &hit["data"]["matches"][0];
+        assert_eq!(m["file"], "profile.js");
+        assert_eq!(
+            m["locator"]["start"],
+            text.match_indices("a.b").nth(i).unwrap().0
+        );
+        assert!(m["evidence_id"].is_string());
+        assert!(!hit.to_string().contains("function a"));
+    }
+    args["kind"] = json!("regex");
+    assert_eq!(c.call("search", args)["data"]["code"], "INVALID_CURSOR");
+    let re = c.call("search", json!({"kind":"regex","query":r"function\s+[ab]"}));
+    assert_eq!(re["data"]["total"], 2, "{re}");
+    assert_eq!(
+        c.call("search", json!({"kind":"regex","query":"["}))["data"]["code"],
+        "INVALID_REGEX"
+    );
+    assert_eq!(
+        c.call("search", json!({"kind":"text","query":"a.b"}))["data"]["total"],
+        0
+    );
+    c.eof();
+}
+
+#[test]
+fn maps_are_explicit_and_use_utf16_columns_without_disclosing_sources_content() {
+    let mut c = Client::new();
+    c.initialize();
+    let root = c.root.clone();
+    fs::write(root.path().join("profile.js"), "/*💾*/function a(){}").unwrap();
+    let map = root.path().join("profile.js.map");
+    fs::write(&map,r#"{"version":3,"sources":["src/profile.ts"],"sourcesContent":["NEVER_EMIT"],"names":[],"mappings":"MACE","file":"profile.js"}"#).unwrap();
+    let inspect = |c: &mut Client| {
+        let f = c.call("search", json!({"kind":"function","query":"a"}));
+        c.call(
+            "inspect",
+            json!({"node_id":f["data"]["matches"][0]["node_id"],"revision":f["revision"]}),
+        )
+    };
+    c.call("index_project", json!({"files":["profile.js"]}));
+    assert!(inspect(&mut c)["data"]["original_location"].is_null());
+    c.call("index_project", json!({"files":["profile.js.map"]}));
+    let location = inspect(&mut c);
+    assert_eq!(
+        location["data"]["original_location"]["source"], "src/profile.ts",
+        "{location}"
+    );
+    assert_eq!(location["data"]["original_location"]["column"], 2);
+    assert_eq!(location["data"]["node"]["locator"]["start"], 8);
+    assert!(!location.to_string().contains("NEVER_EMIT"));
+    fs::write(
+        map,
+        r#"{"version":3,"file":"wrong.js","sources":["x.js"],"names":[],"mappings":"MAAA"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        inspect(&mut c)["data"]["original_location"]["resolution"],
+        "unresolved"
+    );
+    c.eof();
+}
+
+#[test]
+fn enumerate_chunks_and_follow_route_candidates_through_mcp() {
+    let mut c = Client::new();
+    c.initialize();
+    fs::write(c.root.path().join("routes.js"),
+        r#"const User=React.lazy(()=>import("./user.js"));const routes=[{path:"/user",Component:User}]"#).unwrap();
+    fs::write(
+        c.root.path().join("user.js"),
+        "export default function User(){}",
+    )
+    .unwrap();
+    fs::write(c.root.path().join("broken.js"), "function incomplete(").unwrap();
+    let indexed = c.call(
+        "index_project",
+        json!({"files":["routes.js","user.js","broken.js"]}),
+    );
+    assert_eq!(indexed["data"]["chunks"], 2);
+    assert_eq!(indexed["data"]["chunk_links"], 1);
+    assert_eq!(indexed["data"]["failed"], 1);
+    let hits = c.call("search", json!({"kind":"chunk","query":"*","limit":1}));
+    assert_eq!(hits["data"]["total"], 2);
+    assert!(hits["next_cursor"].is_string());
+    let route = c.call("search", json!({"kind":"route","query":"/user"}));
+    let paths = c.call(
+        "relationships",
+        json!({"node_id":route["data"]["matches"][0]["node_id"],"revision":route["revision"],
+        "direction":"outgoing","types":["ROUTE_COMPONENT","LAZY_CHUNK"]}),
+    );
+    assert_eq!(paths["data"]["paths"][0]["label"], "User");
+    assert_eq!(paths["data"]["paths"][1]["file"], "user.js");
+    assert_eq!(paths["data"]["paths"][1]["edge"]["resolution"], "candidate");
+    assert_eq!(
+        c.call("search", json!({"kind":"literal","query":"incomplete("}))["data"]["total"],
+        1
     );
     c.eof();
 }

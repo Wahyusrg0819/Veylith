@@ -3,6 +3,7 @@ use crate::{
     graph::{Graph, Locator},
     source::{DENIED, Result, Workspace},
 };
+use rayon::prelude::*;
 use redb::{
     Database, DatabaseError, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
     TableError, WriteTransaction,
@@ -17,15 +18,11 @@ const REPORTS: Records = TableDefinition::new("reports");
 const JS: Records = TableDefinition::new("js_units");
 const NODES: Records = TableDefinition::new("nodes");
 const EDGES: Records = TableDefinition::new("edges");
-const FORWARD: Records = TableDefinition::new("forward");
-const REVERSE: Records = TableDefinition::new("reverse");
 const DIAGNOSTICS: Records = TableDefinition::new("diagnostics");
-const LOOKUP: Records = TableDefinition::new("lookup");
-const EVIDENCE: Records = TableDefinition::new("evidence");
 const DEPENDENTS: Records = TableDefinition::new("dependents");
 const FAILED: &str = "INDEX_IO";
 const INVALID: &str = "INVALID_INDEX";
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 const ANALYZER: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Serialize, Deserialize)]
@@ -51,7 +48,26 @@ fn rows<T: DeserializeOwned>(tx: &ReadTransaction, table: Records) -> Result<BTr
         .map_err(|_| FAILED)?
         .map(|item| {
             let (key, data) = item.map_err(|_| FAILED)?;
-            let decoded = serde_json::from_slice(data.value()).map_err(|_| INVALID)?;
+            let raw = data.value();
+            let unpacked;
+            let bytes = if let Some(compressed) = raw.strip_prefix(&[0]) {
+                let size = u32::from_le_bytes(
+                    compressed
+                        .get(..4)
+                        .ok_or(INVALID)?
+                        .try_into()
+                        .map_err(|_| INVALID)?,
+                );
+                if size > 32 << 20 {
+                    return Err(INVALID);
+                }
+                unpacked =
+                    lz4_flex::block::decompress_size_prepended(compressed).map_err(|_| INVALID)?;
+                unpacked.as_slice()
+            } else {
+                raw
+            };
+            let decoded = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
             Ok((key.value().to_owned(), decoded))
         })
         .collect()
@@ -69,12 +85,27 @@ fn replace<K: AsRef<str>, T: Serialize>(
         if cancelled() {
             return Err("CANCELLED");
         }
-        let encoded = serde_json::to_vec(&value).map_err(|_| INVALID)?;
+        let mut encoded = serde_json::to_vec(&value).map_err(|_| INVALID)?;
+        if (1024..=32 << 20).contains(&encoded.len()) {
+            let packed = lz4_flex::block::compress_prepend_size(&encoded);
+            if packed.len() + 1 < encoded.len() {
+                encoded.clear();
+                encoded.push(0);
+                encoded.extend_from_slice(&packed);
+            }
+        }
         target
             .insert(key.as_ref(), encoded.as_slice())
             .map_err(|_| FAILED)?;
     }
     Ok(())
+}
+
+fn blocks<T>(items: &[T]) -> impl Iterator<Item = (String, &[T])> {
+    items
+        .chunks(128)
+        .enumerate()
+        .map(|(i, data)| (format!("{i:016x}"), data))
 }
 
 impl Store {
@@ -134,30 +165,26 @@ impl Store {
         if m.schema != SCHEMA || m.analyzer != ANALYZER || m.workspace != self.workspace {
             return Err("SCHEMA_MISMATCH");
         }
-        let graph = Graph {
-            nodes: rows(&tx, NODES)?,
-            edges: rows(&tx, EDGES)?.into_values().collect(),
-            outgoing: rows(&tx, FORWARD)?,
-            incoming: rows(&tx, REVERSE)?,
-            diagnostics: rows(&tx, DIAGNOSTICS)?.into_values().collect(),
-        };
-        graph.validate()?;
-        for (outgoing, adjacency) in [(true, &graph.outgoing), (false, &graph.incoming)] {
-            let mut count = 0;
-            for (key, indices) in adjacency {
-                for &i in indices {
-                    let edge = graph.edges.get(i).ok_or(INVALID)?;
-                    if key != if outgoing { &edge.from } else { &edge.to } {
-                        return Err(INVALID);
-                    }
-                    count += 1;
+        let mut graph = Graph::default();
+        for nodes in rows::<Vec<crate::graph::Node>>(&tx, NODES)?.into_values() {
+            for node in nodes {
+                if graph.nodes.insert(node.node_id.clone(), node).is_some() {
+                    return Err(INVALID);
                 }
             }
-            if count != graph.edges.len() {
-                return Err(INVALID);
+        }
+        for edges in rows::<Vec<crate::graph::Edge>>(&tx, EDGES)?.into_values() {
+            for edge in edges {
+                graph.push_edge(edge);
             }
         }
+        graph.diagnostics = rows::<Vec<crate::graph::Diagnostic>>(&tx, DIAGNOSTICS)?
+            .into_values()
+            .flatten()
+            .collect();
+        graph.validate()?;
         Ok(Some(Index {
+            lookup: crate::search::Lookup::build(&graph),
             graph,
             hashes: rows(&tx, FILES)?,
             units: rows(&tx, JS)?,
@@ -175,7 +202,7 @@ impl Store {
         &self,
         root: &Workspace,
         index: &Index,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<()> {
         if self.workspace != root.id {
             return Err(DENIED);
@@ -185,59 +212,13 @@ impl Store {
         let graph = &index.graph;
         replace(&tx, FILES, &index.hashes, &cancelled)?;
         replace(&tx, JS, &index.units, &cancelled)?;
-        replace(&tx, NODES, &graph.nodes, &cancelled)?;
-        replace(
-            &tx,
-            EDGES,
-            graph
-                .edges
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (format!("{i:016x}"), e)),
-            &cancelled,
-        )?;
-        replace(&tx, FORWARD, &graph.outgoing, &cancelled)?;
-        replace(&tx, REVERSE, &graph.incoming, &cancelled)?;
-        replace(
-            &tx,
-            DIAGNOSTICS,
-            graph
-                .diagnostics
-                .iter()
-                .enumerate()
-                .map(|(i, d)| (format!("{i:016x}"), d)),
-            &cancelled,
-        )?;
-        replace(
-            &tx,
-            EVIDENCE,
-            graph
-                .edges
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (&e.evidence_id, i)),
-            &cancelled,
-        )?;
+        // Store facts once. Rebuild adjacency and label postings from the same snapshot.
+        let nodes: Vec<_> = graph.nodes.values().collect();
+        replace(&tx, NODES, blocks(&nodes), &cancelled)?;
+        replace(&tx, EDGES, blocks(&graph.edges), &cancelled)?;
+        replace(&tx, DIAGNOSTICS, blocks(&graph.diagnostics), &cancelled)?;
         replace(&tx, DEPENDENTS, &index.dependents, &cancelled)?;
         replace(&tx, REPORTS, &index.reports, &cancelled)?;
-        replace(
-            &tx,
-            LOOKUP,
-            graph.nodes.values().flat_map(|node| {
-                let mut keys = vec![(
-                    format!("label/{}/{}", node.label.to_lowercase(), node.node_id),
-                    &node.node_id,
-                )];
-                if let Locator::Structural { tag, id, .. } = &node.locator {
-                    keys.push((format!("tag/{tag}/{}", node.node_id), &node.node_id));
-                    if let Some(name) = id {
-                        keys.push((format!("id/{name}/{}", node.node_id), &node.node_id));
-                    }
-                }
-                keys
-            }),
-            &cancelled,
-        )?;
         let manifest = Manifest {
             schema: SCHEMA,
             analyzer: ANALYZER.into(),
@@ -270,7 +251,7 @@ impl Store {
             let file = ranges.get_mut(edge.file.as_str()).ok_or(INVALID)?;
             file.extend(edge.guards.iter().map(|g| g.span));
         }
-        for (file, spans) in ranges {
+        let verify = |(file, spans): (&str, Vec<[u32; 2]>)| {
             if cancelled() {
                 return Err("CANCELLED");
             }
@@ -280,6 +261,14 @@ impl Store {
                     return Err(INVALID);
                 }
             }
+            Ok(())
+        };
+        if let Some(pool) = &*super::WORKERS
+            && ranges.len() > 1
+        {
+            pool.install(|| ranges.into_par_iter().try_for_each(verify))?;
+        } else {
+            ranges.into_iter().try_for_each(verify)?;
         }
         if cancelled() {
             return Err("CANCELLED");

@@ -123,8 +123,22 @@ impl Graph {
             let from = self.nodes.get(&edge.from).ok_or("INVALID_GRAPH")?;
             let to = self.nodes.get(&edge.to).ok_or("INVALID_GRAPH")?;
             if !valid_endpoints(&edge.relation, &from.kind, &to.kind)
-                || (from.kind == "chunk"
-                    && (from.source_id != to.source_id || edge.source_id != from.source_id))
+                || (matches!(from.kind.as_str(), "chunk" | "route" | "component")
+                    && (edge.source_id != from.source_id
+                        || edge.file != from.file
+                        || !match (&from.locator, &to.locator, &edge.locator) {
+                            (
+                                Locator::Build { .. },
+                                Locator::Build { .. },
+                                Locator::Build { .. },
+                            ) => from.source_id == to.source_id && from.file == to.file,
+                            (
+                                Locator::ByteRange { .. },
+                                Locator::ByteRange { .. },
+                                Locator::ByteRange { .. },
+                            ) => true,
+                            _ => false,
+                        }))
                 || edge.resolution == "unresolved"
                 || (edge.relation == "MAY_CALL"
                     && (edge.via_call_site.is_none() || edge.resolution != "candidate"))
@@ -167,7 +181,11 @@ impl Graph {
                 file: file.into(),
                 label: label
                     .chars()
-                    .take(if kind == "chunk" { 512 } else { 120 })
+                    .take(if matches!(kind, "chunk" | "route" | "component") {
+                        512
+                    } else {
+                        120
+                    })
                     .collect(),
                 locator,
                 page_id: page.map(str::to_owned),
@@ -240,6 +258,9 @@ fn valid_endpoints(relation: &str, from: &str, to: &str) -> bool {
                 "chunk",
                 "chunk"
             )
+            | ("ROUTE_CHUNK", "route", "chunk")
+            | ("ROUTE_COMPONENT", "route", "component")
+            | ("LAZY_CHUNK", "component", "chunk")
             | ("PARENT_OF", "page" | "element", "element")
             | (
                 "DEFINES" | "CALLS" | "PASSES_FUNCTION",

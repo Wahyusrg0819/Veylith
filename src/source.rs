@@ -45,19 +45,41 @@ fn component(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-pub fn allowed(path: &str) -> bool {
-    path.split('/').all(component) && matches!(path.rsplit_once('.'), Some((_, "html" | "js")))
+pub fn script(path: &str) -> bool {
+    matches!(path.rsplit_once('.'), Some((_, "js" | "mjs" | "cjs")))
 }
 
-// Build reports are opt-in. Keep them out of ordinary workspace discovery.
+pub fn allowed(path: &str) -> bool {
+    path.split('/').all(component) && (script(path) || path.ends_with(".html"))
+}
+
+pub fn source_map(path: &str) -> bool {
+    path.strip_suffix(".map")
+        .is_some_and(|p| script(p) && allowed(p))
+}
+
+// Build reports and source maps are opt-in. Keep them out of ordinary workspace discovery.
 pub fn build_report(path: &str) -> bool {
-    path.split('/').all(component)
-        && (path == ".vite/manifest.json"
-            || path.ends_with("/.vite/manifest.json")
-            || matches!(
-                path.rsplit('/').next(),
-                Some("vite-manifest.json" | "webpack-stats.json" | "stats.json")
-            ))
+    source_map(path)
+        || path.split('/').all(component)
+            && (path == ".vite/manifest.json"
+                || path.ends_with("/.vite/manifest.json")
+                || matches!(
+                    path.rsplit('/').next(),
+                    Some(
+                        "vite-manifest.json"
+                            | "webpack-stats.json"
+                            | "stats.json"
+                            | "rspack-stats.json"
+                            | "metafile.json"
+                            | "esbuild-meta.json"
+                            | "esbuild-metafile.json"
+                            | "rollup-bundle.json"
+                            | "parcel-bundles.json"
+                            | "build-manifest.json"
+                            | "app-build-manifest.json"
+                    )
+                ))
 }
 
 pub fn chunk_name(name: &str) -> bool {
@@ -83,7 +105,7 @@ pub fn script_path(page: &str, src: &str) -> Option<String> {
         }
     }
     let path = parts.join("/");
-    (allowed(&path) && path.ends_with(".js")).then_some(path)
+    (allowed(&path) && script(&path)).then_some(path)
 }
 
 fn reparse(meta: &cap_std::fs::Metadata) -> bool {
@@ -178,7 +200,7 @@ impl Workspace {
                     continue;
                 }
                 let path = format!("{prefix}{name}");
-                let meta = self.dir.symlink_metadata(&path).map_err(|_| DENIED)?;
+                let meta = entry.metadata().map_err(|_| DENIED)?;
                 if reparse(&meta) {
                     continue;
                 }
@@ -213,6 +235,12 @@ impl Workspace {
         let mut subpath = std::path::PathBuf::new();
         for part in path.split('/') {
             subpath.push(part);
+            // On Windows the final component is opened without following reparse
+            // points below. Check that handle instead of reopening the path.
+            #[cfg(windows)]
+            if subpath == Path::new(path) {
+                break;
+            }
             let meta = self
                 .dir
                 .symlink_metadata(&subpath)
@@ -221,6 +249,19 @@ impl Workspace {
                 return Err(DENIED);
             }
         }
+        #[cfg(windows)]
+        let file = {
+            use cap_std::fs::{OpenOptions, OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            self.dir
+                .open_with(path, &options)
+                .map_err(|_| "SOURCE_UNAVAILABLE")?
+        };
+        #[cfg(not(windows))]
         let file = self.dir.open(path).map_err(|_| "SOURCE_UNAVAILABLE")?;
         let meta = file.metadata().map_err(|_| DENIED)?;
         if !meta.is_file() || reparse(&meta) {
@@ -230,7 +271,7 @@ impl Workspace {
         if meta.len() > limit {
             return Err("LIMIT_EXCEEDED");
         }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
         let mut stream = file.take(limit + 1);
         loop {
             if cancelled() {
