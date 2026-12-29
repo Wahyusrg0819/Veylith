@@ -3,14 +3,15 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 struct Client {
     child: Child,
     output: std::sync::mpsc::Receiver<String>,
-    root: tempfile::TempDir,
-    _data: tempfile::TempDir,
+    root: Rc<tempfile::TempDir>,
+    _data: Rc<tempfile::TempDir>,
     seq: u32,
 }
 
@@ -32,13 +33,22 @@ impl Client {
             .unwrap();
         }
         let data = tempfile::tempdir().unwrap();
-        Self::start(root, data, false)
+        Self::start(Rc::new(root), Rc::new(data), false, false)
     }
-    fn start(root: tempfile::TempDir, data: tempfile::TempDir, manual: bool) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_veylith"))
+    fn start(
+        root: Rc<tempfile::TempDir>,
+        data: Rc<tempfile::TempDir>,
+        manual: bool,
+        workspace: bool,
+    ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_veylith"));
+        if workspace {
+            command.current_dir(root.path()).arg("--workspace");
+        } else {
+            command.arg("--root").arg(root.path());
+        }
+        let mut child = command
             .env("LOCALAPPDATA", data.path())
-            .arg("--root")
-            .arg(root.path())
             .args(manual.then_some("--manual"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -92,16 +102,14 @@ impl Client {
         assert!(result.to_string().len() <= 8192);
         let body: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(body["schema_version"], "1.0");
+        assert_eq!(body["schema_version"], "1.1");
         assert_eq!(body["revision"], result["structuredContent"]["revision"]);
         assert!(!body.to_string().contains("Users\\"));
         body
     }
     fn restart(&mut self, manual: bool) {
         self.eof();
-        let root = std::mem::replace(&mut self.root, tempfile::tempdir().unwrap());
-        let data = std::mem::replace(&mut self._data, tempfile::tempdir().unwrap());
-        *self = Self::start(root, data, manual);
+        *self = Self::start(self.root.clone(), self._data.clone(), manual, false);
         self.initialize();
     }
     fn eof(&mut self) {
@@ -214,6 +222,64 @@ fn forward_flow_and_eof() {
 }
 
 #[test]
+fn host_workspace_and_fixed_root_can_run_side_by_side() {
+    let mut fixed = Client::new();
+    fixed.initialize();
+    let first = fixed.call("status", json!({}));
+    assert_eq!(first["data"]["root_mode"], "fixed");
+    let indexed = fixed.call("index_project", json!({"files":["profile.html"]}));
+    let mut active = Client::start(fixed.root.clone(), fixed._data.clone(), true, true);
+    active.initialize();
+    let status = active.call("status", json!({}));
+    assert_eq!(status["data"]["status"], "unindexed");
+    assert_eq!(status["data"]["root_mode"], "workspace");
+    assert_eq!(status["data"]["update_mode"], "manual");
+    assert_ne!(status["workspace_id"], first["workspace_id"]);
+    let update = active.call("index_project", json!({"files":["profile.js"]}));
+    assert_eq!(update["coverage"]["processed"], 1);
+    assert_eq!(
+        active.call("search", json!({"kind":"function","query":"onSave"}))["data"]["total"],
+        1
+    );
+    assert_eq!(
+        fixed.call("status", json!({}))["revision"],
+        indexed["revision"]
+    );
+    active.eof();
+    fixed.eof();
+}
+
+#[test]
+fn workspace_rejects_home_and_conflicting_root_options() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    for args in [
+        &["--workspace"][..],
+        &["--workspace", "--root", "."],
+        &["--root", "."],
+        &["--workspace", "--manual", "extra"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_veylith"))
+            .current_dir(home.path())
+            .env("USERPROFILE", home.path())
+            .env("HOME", home.path())
+            .env("LOCALAPPDATA", data.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        if args.len() == 1 {
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).trim(),
+                "ROOT_DENIED"
+            );
+        }
+    }
+    assert!(!data.path().join("Veylith").exists());
+}
+
+#[test]
 fn invalid_root_and_subset_are_rejected() {
     let missing = Command::new(env!("CARGO_BIN_EXE_veylith"))
         .output()
@@ -277,11 +343,7 @@ fn other_process_is_busy_and_crash_preserves_revision() {
     assert_eq!(c.call("status", json!({}))["revision"], first["revision"]);
     c.child.kill().unwrap();
     c.child.wait().unwrap();
-    let mut c = Client::start(
-        std::mem::replace(&mut c.root, tempfile::tempdir().unwrap()),
-        std::mem::replace(&mut c._data, tempfile::tempdir().unwrap()),
-        false,
-    );
+    let mut c = Client::start(c.root.clone(), c._data.clone(), false, false);
     c.initialize();
     assert_eq!(c.call("status", json!({}))["revision"], first["revision"]);
     c.eof();
@@ -627,4 +689,152 @@ fn bundle_offsets_keep_byte_evidence_when_a_map_is_present() {
     assert_eq!(&js[21..24], "f()");
     assert_eq!(js[..21].encode_utf16().count(), 19);
     client.eof();
+}
+
+#[test]
+fn vite_report_requires_opt_in_and_keeps_revision_bound_evidence() {
+    let mut c = Client::new();
+    c.initialize();
+    let file = "dist/.vite/manifest.json";
+    let path = c.root.path().join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let manifest = json!({
+        "src/main.js":{"file":"assets/main-a.js","imports":["_base.js"],"dynamicImports":["src/lazy.js"]},
+        "_base.js":{"file":"assets/base.js"},
+        "src/lazy.js":{"file":"assets/lazy.mjs","imports":["_base.js"]},
+        "style.css":{"file":"assets/style.css"}
+    });
+    fs::write(&path, manifest.to_string()).unwrap();
+    let search = json!({"kind":"chunk","query":"main-"});
+    let before = c.call("index_project", json!({}));
+    assert_eq!(before["coverage"]["processed"], 2);
+    assert_eq!(c.call("search", search.clone())["data"]["total"], 0);
+    let indexed = c.call("index_project", json!({"files":[file]}));
+    assert_eq!(indexed["coverage"]["processed"], 3);
+    let found = c.call("search", search.clone());
+    let main = &found["data"]["matches"][0];
+    let revision = &found["revision"];
+    assert_eq!(main["label"], "assets/main-a.js");
+    assert_eq!(main["file"], file);
+    assert_eq!(main["locator"]["pointer"], "/src~1main.js");
+    let args =
+        json!({"node_id":main["node_id"],"revision":revision,"direction":"outgoing","depth":1});
+    let deps = c.call("relationships", args.clone());
+    let paths = deps["data"]["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0]["edge"]["relation"], "IMPORTS");
+    assert_eq!(paths[1]["edge"]["relation"], "DYNAMIC_IMPORT");
+    assert_eq!(paths[1]["depth"], 1);
+    let ptr = paths[1]["edge"]["locator"]["pointer"].as_str().unwrap();
+    assert_eq!(manifest.pointer(ptr).unwrap(), "src/lazy.js");
+    let incoming = c.call("relationships",json!({"node_id":paths[1]["node_id"],"revision":revision,"direction":"incoming","types":["DYNAMIC_IMPORT"]}));
+    assert_eq!(
+        incoming["data"]["paths"][0]["edge"]["evidence_id"],
+        paths[1]["edge"]["evidence_id"]
+    );
+    let inspected = c.call(
+        "inspect",
+        json!({"node_id":main["node_id"],"revision":revision,"include_snippet":true}),
+    );
+    assert!(inspected["data"]["snippet"].is_null());
+    c.restart(false);
+    assert_eq!(c.call("relationships", args.clone())["revision"], *revision);
+    fs::write(
+        &path,
+        r#"{"entry":{"file":"assets/main-b.js","dynamicImports":["missing"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        c.call("relationships", args)["data"]["code"],
+        "STALE_REVISION"
+    );
+    let new = c.call("search", search);
+    assert_eq!(new["data"]["total"], 1);
+    assert_eq!(new["data"]["matches"][0]["label"], "assets/main-b.js");
+    assert_eq!(new["coverage"]["skipped"], 1);
+    let detail = c.call(
+        "inspect",
+        json!({"node_id":new["data"]["matches"][0]["node_id"],"revision":new["revision"]}),
+    );
+    assert_eq!(detail["data"]["diagnostics"][0]["resolution"], "unresolved");
+    assert_eq!(
+        detail["data"]["diagnostics"][0]["locator"]["pointer"],
+        "/entry/dynamicImports/0"
+    );
+    assert!(detail["data"]["edges"].as_array().unwrap().is_empty());
+    c.eof();
+}
+
+#[test]
+fn webpack_separates_build_topology_from_import_reasons() {
+    let mut c = Client::new();
+    c.initialize();
+    let stats = json!({
+        "chunks":[
+            {"id":"app","files":["app.css","app.js"],"children":[42,43]},
+            {"id":42,"files":["details.js"],"parents":["app"]},
+            {"id":43,"files":["vendor.js"],"parents":["app"]}
+        ],
+        "modules":[
+            {"id":0,"chunks":["app"],"source":"PRIVATE_SOURCE","identifier":"C:/private/file.js"},
+            {"id":1,"chunks":[42],"reasons":[{"type":"import()","moduleId":0,"active":true}]},
+            {"id":2,"chunks":[43],"reasons":[{"type":"import()","moduleId":0,"active":false},{"type":"harmony import specifier","moduleId":0}]},
+            {"id":"","moduleType":"runtime","chunks":["app"]},
+            {"id":"","moduleType":"runtime","chunks":["app"]},
+            {"id":null,"chunks":[],"reasons":[{"type":"import()","moduleId":0}]}
+        ]
+    });
+    let file = "webpack-stats.json";
+    fs::write(c.root.path().join(file), stats.to_string()).unwrap();
+    let indexed = c.call("index_project", json!({"files":[file]}));
+    assert_eq!(indexed["coverage"]["processed"], 1);
+    let hits = c.call("search", json!({"kind":"chunk","query":"app.js"}));
+    let node = &hits["data"]["matches"][0]["node_id"];
+    let revision = &hits["revision"];
+    let mut args =
+        json!({"node_id":node,"revision":revision,"direction":"outgoing","types":["CHUNK_CHILD"]});
+    assert_eq!(
+        c.call("relationships", args.clone())["data"]["paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    args["types"] = json!(["DYNAMIC_IMPORT"]);
+    let dynamic = c.call("relationships", args.clone());
+    let paths = dynamic["data"]["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0]["label"], "details.js");
+    assert_eq!(
+        paths[0]["edge"]["locator"]["pointer"],
+        "/modules/1/reasons/0"
+    );
+    args["types"] = json!(["IMPORTS"]);
+    assert_eq!(
+        c.call("relationships", args)["data"]["paths"][0]["label"],
+        "vendor.js"
+    );
+    let detail = c.call(
+        "inspect",
+        json!({"node_id":node,"revision":revision,"include_snippet":true}),
+    );
+    assert!(!detail.to_string().contains("PRIVATE_SOURCE"));
+    assert!(!detail.to_string().contains("C:/private"));
+    c.restart(true);
+    fs::write(c.root.path().join(file), "{").unwrap();
+    assert_eq!(
+        c.call("search", json!({"kind":"chunk","query":"app"}))["data"]["code"],
+        "STALE_SOURCE"
+    );
+    let invalid = c.call("index_project", json!({"files":[file]}));
+    assert_eq!(invalid["coverage"]["failed"], 1);
+    assert_eq!(
+        invalid["coverage"]["issues"][0][1],
+        "INVALID_BUILD_METADATA"
+    );
+    assert_eq!(
+        c.call("search", json!({"kind":"chunk","query":"app"}))["data"]["total"],
+        0
+    );
+    c.eof();
 }

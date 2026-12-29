@@ -9,6 +9,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod build;
 pub mod coordinator;
 pub mod disk;
 mod html;
@@ -80,11 +81,26 @@ impl Index {
     ) -> Result<Option<Self>> {
         let full = files.is_none();
         let selected: BTreeSet<String> = match files {
-            Some(list) if list.is_empty() || list.iter().any(|p| !source::allowed(p)) => {
+            Some(list)
+                if list.is_empty()
+                    || list
+                        .iter()
+                        .any(|p| !source::allowed(p) && !source::build_report(p)) =>
+            {
                 return Err(DENIED);
             }
             Some(list) => list.into_iter().collect(),
-            None => root.paths(&cancelled)?.into_iter().collect(),
+            None => root
+                .paths(&cancelled)?
+                .into_iter()
+                .chain(
+                    previous
+                        .into_iter()
+                        .flat_map(|index| index.reports.keys())
+                        .filter(|p| source::build_report(p))
+                        .cloned(),
+                )
+                .collect(),
         };
         let mut paths = selected.clone();
         if !full && let Some(old) = previous {
@@ -245,7 +261,26 @@ impl Index {
                     let snap = index.verified_checked(root, &file, &cancelled)?;
                     let source = id(&[&file, &snap.hash]);
                     index.recalculated.push(file.clone());
-                    if file.ends_with(".js") {
+                    if source::build_report(&file) {
+                        match build::parse(&file, &source, &snap.text, &cancelled) {
+                            Ok(graph) => {
+                                if !graph.diagnostics.is_empty() {
+                                    index.coverage.skipped = graph.diagnostics.len();
+                                    index.coverage.issue(&file, "UNRESOLVED_CHUNK");
+                                }
+                                index.graph.nodes.extend(graph.nodes);
+                                index.graph.diagnostics.extend(graph.diagnostics);
+                                for edge in graph.edges {
+                                    index.graph.push_edge(edge);
+                                }
+                            }
+                            Err("CANCELLED") => return Err("CANCELLED"),
+                            Err(code) => {
+                                index.coverage.failed = 1;
+                                index.coverage.issue(&file, code);
+                            }
+                        }
+                    } else if file.ends_with(".js") {
                         match analysis::javascript_at(
                             &mut index.graph,
                             &source,

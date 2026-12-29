@@ -5,10 +5,18 @@ param(
     [switch]$WithoutSkill,
     [ValidateSet('matching','different','unresolved')][string]$Variant='matching',
     [ValidateSet('auto','manual')][string]$Refresh,
+    [switch]$BuildReports,
+    [switch]$SwitchWorkspace,
     [switch]$Restart,
     [switch]$Release
 )
 $ErrorActionPreference = 'Stop'
+if ($BuildReports -and ($Refresh -or $Restart -or $Variant -ne 'matching')) {
+    throw 'Run the isolated build report check separately.'
+}
+if ($SwitchWorkspace -and ($BuildReports -or $Refresh -or $Restart -or $Variant -ne 'matching')) {
+    throw 'Run the workspace switch check separately.'
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $flavor = if ($Release) { 'release' } else { 'debug' }
 $binary = (Get-Item -LiteralPath "$repo\target\$flavor\veylith.exe").FullName
@@ -32,9 +40,12 @@ $env:OPENCODE_DISABLE_LSP_DOWNLOAD = 'true'
 $env:VEYLITH_LOCAL_TEST = 'synthetic'
 Remove-Item Env:OPENCODE_CONFIG, Env:OPENCODE_CONFIG_CONTENT, Env:OPENCODE_SERVER_URL -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $work,$config,$env:LOCALAPPDATA | Out-Null
-Copy-Item -LiteralPath $binary -Destination "$profileRoot\veylith.exe"
-$binary = "$profileRoot\veylith.exe"
+# Keep a stable executable path, as in a global installation. Each run has a private data directory.
 Copy-Item -Path "$repo\tests\fixtures\small\*" -Destination $work
+if ($BuildReports) {
+    [IO.File]::WriteAllText("$work\vite-manifest.json",'{"app":{"file":"app.js","dynamicImports":["lazy"]},"lazy":{"file":"lazy.js"}}')
+    [IO.File]::WriteAllText("$work\webpack-stats.json",'{"chunks":[{"id":0,"files":["main.js"],"children":[1]},{"id":1,"files":["detail.js"]}],"modules":[{"id":7,"chunks":[0]},{"id":8,"chunks":[1],"reasons":[{"type":"import()","moduleId":7}]}]}')
+}
 if ($Variant -ne 'matching') {
     Copy-Item -LiteralPath "$repo\tests\fixtures\review\$Variant.js" -Destination "$work\profile.js" -Force
 }
@@ -121,29 +132,40 @@ try {
             settings=@{baseURL="http://127.0.0.1:$port/v1"}
             models=@{fixture=@{name='Synthetic test'}}
         }}
-        mcp=@{servers=@{veylith=@{type='local';codemode=$false;pool=$false;timeout=@{execution=15000};command=@($binary,'--root',$work)}}}
+        mcp=@{servers=@{veylith=@{type='local';cwd='.';codemode=$false;pool=$false;timeout=@{execution=15000};command=@($binary,'--workspace')}}}
     }
     if ($Refresh) {
         [IO.File]::WriteAllText("$work\outside.js",'function outside() {}')
         if ($Refresh -eq 'manual') { $settings.mcp.servers.veylith.command+='--manual' }
     }
     $settings | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath "$config\opencode.json"
-    $passes=if($Restart -or $Refresh){2}else{1}
+    if ($SwitchWorkspace) {
+        $second=Join-Path $profileRoot 'second workspace'
+        Copy-Item -LiteralPath $work -Destination $second -Recurse
+        [IO.File]::WriteAllText("$second\profile.js",'function secondWorkspace(){}')
+    }
+    $passes=if($SwitchWorkspace){3}elseif($Restart -or $Refresh){2}else{1}
     foreach ($pass in 1..$passes) {
-    $lastStep=if(!$Refresh){10}elseif($pass -eq 1){5}else{9}
+    $activeWork=if($SwitchWorkspace -and $pass -eq 2){$second}else{$work}
+    $lastStep=if($SwitchWorkspace){5}elseif($BuildReports){7}elseif(!$Refresh){10}elseif($pass -eq 1){5}else{9}
     if ($Refresh -and $pass -eq 2) {
         [IO.File]::WriteAllText("$work\profile.js",'function afterRestart() {}')
         [IO.File]::WriteAllText("$work\outside.js",'function outsideChanged() {}')
     }
     $stdout = "$profileRoot\events-$pass.jsonl"
     $stderr = "$profileRoot\stderr-$pass.txt"
+    $existing = @(Get-Process -Name veylith -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     Write-Output "Test directory $profileRoot"
-    $prompt=if($Refresh){
+    $prompt=if($SwitchWorkspace){
+        '"Check status before indexing. Only profile.js in the active workspace is approved."'
+    }elseif($BuildReports){
+        '"Check status first. Only vite-manifest.json and webpack-stats.json are approved. Report dynamic build dependencies."'
+    }elseif($Refresh){
         '"Check status first. Only profile.js is approved for indexing and explicit refresh."'
     }else{
         '"Index this synthetic workspace with permission and trace the Simpan button."'
     }
-    $run = Start-Process -FilePath $Rune -WorkingDirectory $work -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ArgumentList @(
+    $run = Start-Process -FilePath $Rune -WorkingDirectory $activeWork -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ArgumentList @(
         'run','--standalone','--format','json','--model','loopback/fixture','--title','Veylith-test',$prompt)
     $step = 0
     $answer = $null
@@ -174,8 +196,9 @@ try {
                 Write-Output ('Tools ' + ($names -join ','))
                 Write-Output ('AGENTS ' + $all.Contains('Prefer Veylith') + ' Skill ' + $all.Contains('Trace local HTML button events'))
                 if (($all.Contains('Prefer Veylith') -ne $hasGuidance) -or ($all.Contains('Trace local HTML button events') -eq [bool]$WithoutSkill)) { throw 'Unexpected guidance discovery' }
-                $process = Get-Process -Name veylith -ErrorAction SilentlyContinue | Where-Object Path -eq $binary
-                if (!$process) {throw 'Veylith child not found'}
+                $process = @(Get-Process -Name veylith -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $binary -and $_.Id -notin $existing })
+                if ($process.Count -ne 1) {throw 'Expected one new Veylith child'}
+                $process = $process[0]
                 if (!$WithoutSkill -and !$loaded) {
                     $spec = ($request.tools | Where-Object { $_.function.name -eq 'skill' }).function.parameters
                     Write-Output ($spec | ConvertTo-Json -Depth 6 -Compress)
@@ -187,13 +210,68 @@ try {
             if ($last.role -eq 'tool') {
                 $content = $last.content
                 if ($content -is [array]) { $content = $content[0].text }
-                if ($content.Contains($privateMarker) -or ($step -gt 0 -and $content.Contains($work))) {throw 'Unexpected disclosure'}
+                if ($content.Contains($privateMarker) -or ($step -gt 0 -and $content.Contains($activeWork))) {throw 'Unexpected disclosure'}
                 if (($Refresh -or $step -ne 6) -and $content.Contains('tersimpan.')) {throw 'Unrequested source literal'}
                 if ($step -eq 0) {
                     if (!$content.Contains('Use the actual tool names')) {throw 'Skill body not loaded'}
                 } elseif ($step -ne 9) { $body = $content | ConvertFrom-Json -AsHashtable }
             }
-            if ($Refresh) {
+            if ($SwitchWorkspace) {
+                $action = switch ($step) {
+                    0 { 'status' }
+                    1 {
+                        if ($body.data.root_mode -ne 'workspace' -or !$body.workspace_id) {throw 'Host workspace mode is inactive'}
+                        if ($pass -le 2 -and ($body.data.status -ne 'unindexed' -or $body.revision)) {throw 'New workspace inherited a prior index'}
+                        if ($pass -eq 1) { $firstId=$body.workspace_id }
+                        if ($pass -eq 2 -and $body.workspace_id -eq $firstId) {throw 'Workspace did not change'}
+                        if ($pass -eq 3 -and ($body.workspace_id -ne $firstId -or $body.revision -ne $firstRevision)) {throw 'Original index was not restored'}
+                        $arguments=@{files=@('profile.js')}; 'index_project'
+                    }
+                    2 {
+                        if ($body.coverage.processed -ne 1 -or $body.coverage.failed) {throw 'Wrong file scope'}
+                        if ($pass -eq 1) { $firstRevision=$body.revision }
+                        $arguments=@{kind='function';query='onSave'}; 'search'
+                    }
+                    3 {
+                        if ($body.data.total -ne [int]($pass -ne 2)) {throw 'First project result mismatch'}
+                        $arguments=@{kind='function';query='secondWorkspace'}; 'search'
+                    }
+                    4 {
+                        if ($body.data.total -ne [int]($pass -eq 2)) {throw 'Second project result mismatch'}
+                        $answer="PASS workspace $pass $($body.workspace_id.Substring(0,12)) revision $($body.revision)"
+                        Write-Host $answer
+                    }
+                }
+            } elseif ($BuildReports) {
+                $action = switch ($step) {
+                    0 { 'status' }
+                    1 {
+                        if ($body.data.status -ne 'unindexed') {throw 'Unexpected initial scan'}
+                        $arguments=@{files=@('vite-manifest.json','webpack-stats.json')}; 'index_project'
+                    }
+                    2 {
+                        if ($body.coverage.processed -ne 2 -or $body.coverage.failed -or $body.coverage.skipped) {throw 'Invalid build report coverage'}
+                        $revision=$body.revision
+                        $arguments=@{kind='chunk';query='app.js'}; 'search'
+                    }
+                    {$_ -in 3,5} {
+                        if ($body.revision -ne $revision -or $body.data.total -ne 1) {throw 'Expected one matching chunk'}
+                        $arguments=@{node_id=$body.data.matches[0].node_id;revision=$revision;direction='outgoing';types=@('DYNAMIC_IMPORT')}; 'relationships'
+                    }
+                    {$_ -in 4,6} {
+                        $expected=if ($step -eq 4) {'lazy.js'}else{'detail.js'}
+                        $paths=$body.data.paths
+                        if ($body.revision -ne $revision -or $paths.Count -ne 1 -or $paths[0].label -ne $expected -or
+                            $paths[0].edge.relation -ne 'DYNAMIC_IMPORT' -or !$paths[0].edge.locator.pointer) {throw 'Missing dynamic import evidence'}
+                        if ($step -eq 4) {
+                            $arguments=@{kind='chunk';query='main.js'}; 'search'
+                        } else {
+                            $answer="PASS Vite and Webpack via Rune $revision"
+                            Write-Host $answer
+                        }
+                    }
+                }
+            } elseif ($Refresh) {
                 # Only the first pass has permission to create a fresh subset.
                 $files=@{files=@('profile.js')}
                 $query=@{kind='function';query='afterRestart'}

@@ -11,26 +11,44 @@ mod windows;
 use rmcp::ServiceExt;
 use std::{env, path::PathBuf, process::ExitCode};
 
-fn read_root() -> Option<(PathBuf, bool)> {
+enum Root {
+    Fixed(PathBuf),
+    Workspace,
+}
+
+fn read_root() -> Option<(Root, bool)> {
     let mut args = env::args_os().skip(1);
-    let flag = args.next()?;
-    let root = PathBuf::from(args.next()?);
+    let root = match args.next()?.to_str()? {
+        "--workspace" => Root::Workspace,
+        "--root" => {
+            let path = PathBuf::from(args.next()?);
+            if !path.is_absolute() {
+                return None;
+            }
+            Root::Fixed(path)
+        }
+        _ => return None,
+    };
     let manual = match args.next() {
         None => false,
         Some(v) if v == "--manual" => true,
         _ => return None,
     };
-    (flag == "--root" && root.is_absolute() && args.next().is_none()).then_some((root, manual))
+    args.next().is_none().then_some((root, manual))
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| eprintln!("Internal error")));
     let Some((root, manual)) = read_root() else {
-        eprintln!("Usage: veylith --root <absolute-local-directory> [--manual]");
+        eprintln!("Usage: veylith (--root <absolute-local-directory> | --workspace) [--manual]");
         return ExitCode::from(2);
     };
-    let Ok(root) = source::Workspace::open(&root) else {
+    let workspace = match root {
+        Root::Fixed(path) => source::Workspace::open(&path),
+        Root::Workspace => source::Workspace::current(),
+    };
+    let Ok(root) = workspace else {
         eprintln!("ROOT_DENIED");
         return ExitCode::from(2);
     };

@@ -10,6 +10,7 @@ pub struct Workspace {
     dir: Dir,
     pub id: String,
     pub canonical: std::path::PathBuf,
+    pub follows_workspace: bool,
 }
 
 pub struct Snapshot {
@@ -48,6 +49,23 @@ pub fn allowed(path: &str) -> bool {
     path.split('/').all(component) && matches!(path.rsplit_once('.'), Some((_, "html" | "js")))
 }
 
+// Build reports are opt-in. Keep them out of ordinary workspace discovery.
+pub fn build_report(path: &str) -> bool {
+    path.split('/').all(component)
+        && (path == ".vite/manifest.json"
+            || path.ends_with("/.vite/manifest.json")
+            || matches!(
+                path.rsplit('/').next(),
+                Some("vite-manifest.json" | "webpack-stats.json" | "stats.json")
+            ))
+}
+
+pub fn chunk_name(name: &str) -> bool {
+    name.len() <= 512
+        && name.split('/').all(component)
+        && matches!(name.rsplit_once('.'), Some((_, "js" | "mjs" | "cjs")))
+}
+
 pub fn script_path(page: &str, src: &str) -> Option<String> {
     if src.starts_with('/') || src.contains(['\\', ':', '?', '#', '%']) {
         return None;
@@ -79,6 +97,29 @@ fn reparse(meta: &cap_std::fs::Metadata) -> bool {
 }
 
 impl Workspace {
+    // Resolve the host's working directory once. Tool requests cannot retarget a running server.
+    pub fn current() -> Result<Self> {
+        let cwd = std::env::current_dir().map_err(|_| DENIED)?;
+        let mut root = Self::open(&cwd)?;
+        if root.canonical.parent().is_none() {
+            return Err(DENIED);
+        }
+        for home in ["USERPROFILE", "HOME"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+        {
+            if let Ok(home) = Path::new(&home).canonicalize()
+                && home.starts_with(&root.canonical)
+            {
+                return Err(DENIED);
+            }
+        }
+        // A fixed-root client may already own this path with a different approved file list.
+        root.id = digest(format!("workspace\0{}", root.id).as_bytes());
+        root.follows_workspace = true;
+        Ok(root)
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         if !root.is_absolute() {
             return Err(DENIED);
@@ -108,7 +149,12 @@ impl Workspace {
         let canonical = root.canonicalize().map_err(|_| DENIED)?;
         let dir = Dir::open_ambient_dir(&canonical, ambient_authority()).map_err(|_| DENIED)?;
         let id = digest(canonical.as_os_str().as_encoded_bytes());
-        Ok(Self { dir, id, canonical })
+        Ok(Self {
+            dir,
+            id,
+            canonical,
+            follows_workspace: false,
+        })
     }
 
     pub fn paths(&self, cancelled: impl Fn() -> bool) -> Result<Vec<String>> {
@@ -161,7 +207,7 @@ impl Workspace {
         budget: u64,
         cancelled: impl Fn() -> bool,
     ) -> Result<Snapshot> {
-        if !allowed(path) {
+        if !allowed(path) && !build_report(path) {
             return Err(DENIED);
         }
         let mut subpath = std::path::PathBuf::new();

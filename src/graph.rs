@@ -13,6 +13,9 @@ pub struct Guard {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Locator {
+    Build {
+        pointer: String,
+    },
     ByteRange {
         start: u32,
         end: u32,
@@ -120,6 +123,8 @@ impl Graph {
             let from = self.nodes.get(&edge.from).ok_or("INVALID_GRAPH")?;
             let to = self.nodes.get(&edge.to).ok_or("INVALID_GRAPH")?;
             if !valid_endpoints(&edge.relation, &from.kind, &to.kind)
+                || (from.kind == "chunk"
+                    && (from.source_id != to.source_id || edge.source_id != from.source_id))
                 || edge.resolution == "unresolved"
                 || (edge.relation == "MAY_CALL"
                     && (edge.via_call_site.is_none() || edge.resolution != "candidate"))
@@ -144,6 +149,7 @@ impl Graph {
         page: Option<&str>,
     ) -> String {
         let key = match &locator {
+            Locator::Build { pointer } => pointer.clone(),
             Locator::ByteRange { start, end } => format!("{start}:{end}"),
             Locator::Structural { order, .. } => order.to_string(),
         };
@@ -159,7 +165,10 @@ impl Graph {
                 source_id: source.into(),
                 kind: kind.into(),
                 file: file.into(),
-                label: label.chars().take(120).collect(),
+                label: label
+                    .chars()
+                    .take(if kind == "chunk" { 512 } else { 120 })
+                    .collect(),
                 locator,
                 page_id: page.map(str::to_owned),
                 parent_id: None,
@@ -182,6 +191,7 @@ impl Graph {
         evidence: Evidence<'_>,
     ) -> &mut Edge {
         let key = match &evidence.locator {
+            Locator::Build { pointer } => pointer.clone(),
             Locator::ByteRange { start, end } => format!("{start}:{end}"),
             Locator::Structural { order, .. } => format!("dom:{order}"),
         };
@@ -225,6 +235,11 @@ fn valid_endpoints(relation: &str, from: &str, to: &str) -> bool {
     matches!(
         (relation, from, to),
         ("LOADS", "page", "unit")
+            | (
+                "IMPORTS" | "DYNAMIC_IMPORT" | "CHUNK_CHILD",
+                "chunk",
+                "chunk"
+            )
             | ("PARENT_OF", "page" | "element", "element")
             | (
                 "DEFINES" | "CALLS" | "PASSES_FUNCTION",

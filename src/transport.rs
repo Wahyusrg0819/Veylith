@@ -28,6 +28,7 @@ struct StatusArgs {
 #[serde(deny_unknown_fields)]
 struct IndexArgs {
     mode: Option<String>,
+    /// Explicit files can include .vite/manifest.json, vite-manifest.json or webpack-stats.json (stats.json).
     files: Option<Vec<String>>,
     #[serde(default)]
     mappings: Option<Vec<Mapping>>,
@@ -44,7 +45,7 @@ struct Mapping {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
-    /// element, selector, function, symbol, text or file.
+    /// element, selector, function, symbol, text, file or chunk (emitted asset name).
     kind: String,
     query: String,
     page_id: Option<String>,
@@ -71,7 +72,7 @@ struct RelationshipsArgs {
     page_id: Option<String>,
     event: Option<String>,
     types: Option<Vec<String>>,
-    /// Function call depth. Default 3, maximum 8.
+    /// Function call or build dependency depth. Default 3, maximum 8.
     depth: Option<usize>,
     /// Default 100, maximum 500.
     max_nodes: Option<usize>,
@@ -284,6 +285,7 @@ impl Server {
             return self.respond(s.index.as_deref(), Err("JOB_NOT_FOUND"));
         }
         self.respond(s.index.as_deref(),Ok(json!({"status":s.state,"server_version":env!("CARGO_PKG_VERSION"),
+            "root_mode":if self.root.follows_workspace{"workspace"}else{"fixed"},
             "job":s.job,"indexing":s.running,"recovery":s.recovery,
             "update_mode":if self.coordinator.manual{"manual"}else{"on_demand"},
             "scope":s.index.as_ref().map(|i| if i.scope.is_some(){"files"}else{"workspace"}),
@@ -293,7 +295,7 @@ impl Server {
     }
 
     #[tool(
-        description = "With initial indexing permission, index local UTF-8 HTML and JS. Optional files are root-relative. Publish one complete local revision."
+        description = "Index approved local HTML and JS. Opt in to Vite manifests or Webpack stats by listing their root-relative paths in files. Build metadata never grants access to referenced assets."
     )]
     async fn index_project(
         &self,
@@ -361,7 +363,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Find indexed nodes by element label, #id selector, function, symbol or text. Inspect the returned ID and revision."
+        description = "Find indexed nodes by element label, selector, function, symbol, text, file or chunk. Chunk queries match emitted names in explicit build reports."
     )]
     async fn search(
         &self,
@@ -370,7 +372,7 @@ impl Server {
     ) -> Response {
         if !matches!(
             args.kind.as_str(),
-            "element" | "selector" | "function" | "symbol" | "text" | "file"
+            "element" | "selector" | "function" | "symbol" | "text" | "file" | "chunk"
         ) {
             return self.failure("UNSUPPORTED_KIND").await;
         }
@@ -483,7 +485,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Trace indexed outgoing or incoming paths. Supply an event for element listeners, including propagation candidates. Depth counts function calls only. Never infer runtime order."
+        description = "Trace incoming or outgoing relationships. Depth counts calls or build dependencies. For chunks filter by IMPORTS, DYNAMIC_IMPORT or CHUNK_CHILD. Runtime execution remains unknown."
     )]
     async fn relationships(
         &self,
@@ -513,6 +515,9 @@ impl Server {
                             | "DEFINES"
                             | "PASSES_FUNCTION"
                             | "PARENT_OF"
+                            | "IMPORTS"
+                            | "DYNAMIC_IMPORT"
+                            | "CHUNK_CHILD"
                             | "SELECTS"
                     )
                 })

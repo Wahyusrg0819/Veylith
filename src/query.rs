@@ -119,7 +119,13 @@ impl Graph {
                 } else {
                     matches!(
                         edge.relation.as_str(),
-                        "CALLS" | "MAY_CALL" | "HAS_LISTENER" | "HANDLED_BY"
+                        "CALLS"
+                            | "MAY_CALL"
+                            | "HAS_LISTENER"
+                            | "HANDLED_BY"
+                            | "IMPORTS"
+                            | "DYNAMIC_IMPORT"
+                            | "CHUNK_CHILD"
                     )
                 };
                 if !included {
@@ -155,7 +161,10 @@ impl Graph {
                 }
                 let target_id = if incoming { &edge.from } else { &edge.to };
                 let dest = self.nodes.get(target_id).ok_or("INVALID_GRAPH")?;
-                let cost = usize::from(matches!(edge.relation.as_str(), "CALLS" | "MAY_CALL"));
+                let cost = usize::from(matches!(
+                    edge.relation.as_str(),
+                    "CALLS" | "MAY_CALL" | "IMPORTS" | "DYNAMIC_IMPORT" | "CHUNK_CHILD"
+                ));
                 let depth = path.depth + cost;
                 if depth > query.depth {
                     truncated = true;
