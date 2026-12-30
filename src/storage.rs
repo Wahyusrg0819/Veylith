@@ -25,10 +25,12 @@ pub(crate) static WORKERS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|
 mod build;
 pub mod coordinator;
 pub mod disk;
-mod html;
+pub(crate) mod html;
 mod link;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v3;
 
 pub type Mappings = BTreeMap<(String, String), String>;
 
@@ -50,7 +52,16 @@ impl Coverage {
 }
 
 #[derive(Clone, Default, Serialize, serde::Deserialize)]
+struct LinkReport {
+    edges: std::ops::Range<usize>,
+    diagnostics: std::ops::Range<usize>,
+    missing: usize,
+}
+
+#[derive(Clone, Default, Serialize, serde::Deserialize)]
 struct FileReport {
+    #[serde(default)]
+    links: Option<LinkReport>,
     bytes: u64,
     error: Option<String>,
     coverage: Coverage,
@@ -58,9 +69,22 @@ struct FileReport {
     diagnostics: std::ops::Range<usize>,
 }
 
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub struct Revision {
+    pub id: String,
+    pub published_ms: u64,
+    pub processed: usize,
+    pub failed: usize,
+    pub changed: usize,
+}
+
 #[derive(Clone, Default)]
 pub struct Index {
     pub graph: Graph,
+    pub history: Vec<Revision>,
+    pub embeddings: std::sync::OnceLock<Result<crate::planner::Embeddings>>,
+    pub reused_links: usize,
+    pub relinked: usize,
     pub lookup: crate::search::Lookup,
     pub hashes: BTreeMap<String, String>,
     pub coverage: Coverage,
@@ -429,7 +453,7 @@ impl Index {
         }
         index.coverage = total;
         index.units = units;
-        index.link(&cancelled)?;
+        index.link(previous, &cancelled)?;
         index.graph.validate()?;
         index.lookup = crate::search::Lookup::build(&index.graph);
         let timestamp = SystemTime::now()
@@ -441,6 +465,20 @@ impl Index {
             &timestamp.to_string(),
             previous.map_or("", |i| &i.revision),
         ]);
+        if let Some(old) = previous {
+            index.history.clone_from(&old.history);
+        }
+        index.history.insert(
+            0,
+            Revision {
+                id: index.revision.clone(),
+                published_ms: (timestamp / 1_000_000) as u64,
+                processed: index.coverage.processed,
+                failed: index.coverage.failed,
+                changed: index.recalculated.len(),
+            },
+        );
+        index.history.truncate(16);
         Ok(Some(index))
     }
 

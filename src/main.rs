@@ -1,6 +1,8 @@
 mod analysis;
 mod context;
 mod graph;
+mod insights;
+mod planner;
 mod query;
 mod search;
 mod source;
@@ -17,7 +19,7 @@ enum Root {
     Workspace,
 }
 
-fn read_root() -> Option<(Root, bool)> {
+fn read_root() -> Option<(Root, bool, bool)> {
     let mut args = env::args_os().skip(1);
     let root = match args.next()?.to_str()? {
         "--workspace" => Root::Workspace,
@@ -30,19 +32,29 @@ fn read_root() -> Option<(Root, bool)> {
         }
         _ => return None,
     };
-    let manual = match args.next() {
-        None => false,
-        Some(v) if v == "--manual" => true,
+    let (manual, dashboard) = match args.next() {
+        None => (false, false),
+        Some(v) if v == "--manual" => (true, false),
+        Some(v) if v == "--dashboard" => (false, true),
         _ => return None,
     };
-    args.next().is_none().then_some((root, manual))
+    args.next().is_none().then_some((root, manual, dashboard))
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| eprintln!("Internal error")));
-    let Some((root, manual)) = read_root() else {
-        eprintln!("Usage: veylith (--root <absolute-local-directory> | --workspace) [--manual]");
+    if env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--version")])
+    {
+        println!("veylith {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let Some((root, manual, dashboard)) = read_root() else {
+        eprintln!(
+            "Usage: veylith (--root <absolute-local-directory> | --workspace) [--manual | --dashboard]"
+        );
         return ExitCode::from(2);
     };
     let workspace = match root {
@@ -57,6 +69,22 @@ async fn main() -> ExitCode {
         eprintln!("Missing local data directory");
         return ExitCode::from(2);
     };
+    if dashboard {
+        return match storage::disk::Store::open(&root, &base).and_then(|s| s.load()) {
+            Ok(Some(index)) => {
+                println!("{}", index.dashboard());
+                ExitCode::SUCCESS
+            }
+            Ok(None) => {
+                eprintln!("NOT_INDEXED");
+                ExitCode::FAILURE
+            }
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let server = match transport::Server::new(root, &base, manual) {
         Ok(server) => server,
         Err(code) => {

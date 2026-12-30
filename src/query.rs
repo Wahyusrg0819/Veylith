@@ -193,6 +193,7 @@ impl Graph {
                 let mut evidence = path.evidence.clone();
                 evidence.push(&edge.evidence_id);
                 let mut shown = json!(edge);
+                shown["confidence"] = json!(crate::insights::confidence(edge));
                 if path.ancestor && edge.relation == "HAS_LISTENER" {
                     shown["position"] = json!("ancestor");
                 }

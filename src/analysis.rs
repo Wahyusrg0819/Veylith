@@ -390,7 +390,20 @@ pub fn javascript_at(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Unit> {
     let arena = Allocator::default();
-    let mode = if file.ends_with(".html") {
+    let component = if file.ends_with(".vue") || file.ends_with(".svelte") {
+        Some(crate::storage::html::component_script(text)?)
+    } else {
+        None
+    };
+    let mode = if let Some((_, ty)) = &component {
+        *ty
+    } else if file.ends_with(".jsx") {
+        SourceType::jsx()
+    } else if file.ends_with(".tsx") {
+        SourceType::tsx()
+    } else if file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
+        SourceType::ts()
+    } else if file.ends_with(".html") {
         SourceType::script()
     } else if file.ends_with(".mjs") {
         SourceType::mjs()
@@ -399,6 +412,7 @@ pub fn javascript_at(
     } else {
         SourceType::unambiguous()
     };
+    let text = component.as_ref().map_or(text, |(code, _)| code.as_str());
     let parsed = Source::from_str(text, mode, &arena).parse();
     if !parsed.diagnostics.is_empty() {
         return Err("PARSE_FAILED");
@@ -488,6 +502,22 @@ pub fn javascript_at(
             [0, text.len() as u32].into(),
             None,
         );
+        if component.is_some() {
+            let label = file
+                .rsplit('/')
+                .next()
+                .unwrap_or(file)
+                .rsplit_once('.')
+                .map_or(file, |(base, _)| base);
+            graph.add(
+                source,
+                file,
+                "component",
+                label,
+                [0, text.len() as u32].into(),
+                None,
+            );
+        }
         let (mut module, imports) = facts.module(&parsed.program, &nodes);
         facts.lazy_components(&mut module, graph, source, file);
         (module, imports)

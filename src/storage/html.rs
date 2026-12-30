@@ -430,3 +430,53 @@ impl Index {
         Ok(())
     }
 }
+
+/// Mask markup with ASCII spaces. Raw offsets still address the original UTF-8 file.
+pub(crate) fn component_script(html: &str) -> Result<(String, oxc_span::SourceType)> {
+    use oxc_span::SourceType;
+    let doc = Html::parse_document(html);
+    let selector = Selector::parse("script").map_err(|_| "INVALID_SELECTOR")?;
+    let mut masked = vec![b' '; html.len()];
+    let mut mode = None;
+    for (i, el) in doc.select(&selector).enumerate() {
+        if i >= 8 {
+            return Err("LIMIT_EXCEEDED");
+        }
+        if el.attr("src").is_some()
+            || el
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .any(|parent| !matches!(parent.value().name(), "html" | "head" | "body"))
+        {
+            return Err("UNSUPPORTED_COMPONENT_SCRIPT");
+        }
+        let ty = match el.attr("lang").unwrap_or("js") {
+            "ts" | "typescript" => SourceType::ts(),
+            "tsx" => SourceType::tsx(),
+            "jsx" => SourceType::jsx(),
+            "js" | "javascript" => SourceType::mjs(),
+            _ => return Err("UNSUPPORTED_COMPONENT_SCRIPT"),
+        };
+        if mode.is_some_and(|m| m != ty) {
+            return Err("MIXED_COMPONENT_LANGUAGES");
+        }
+        mode = Some(ty);
+        let body = el.text().collect::<String>();
+        if body.trim().is_empty() {
+            continue;
+        }
+        let (start, end) = inline_range(html, &body).ok_or("AMBIGUOUS_COMPONENT_SCRIPT")?;
+        if start >= 2 {
+            masked[start - 2] = b'\n';
+            masked[start - 1] = b';';
+        }
+        masked[start..end].copy_from_slice(&html.as_bytes()[start..end]);
+        if end < masked.len() {
+            masked[end] = b'\n';
+        }
+    }
+    Ok((
+        String::from_utf8(masked).map_err(|_| "INVALID_UTF8")?,
+        mode.unwrap_or_else(SourceType::mjs),
+    ))
+}

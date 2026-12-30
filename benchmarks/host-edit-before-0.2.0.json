@@ -1,0 +1,42 @@
+{
+  "transport": "codex-app-server",
+  "version": "0.2.0",
+  "binary_sha256": "fdbf2c263a172e4a0964c7c174bf879cd11bacd518740e44ba01420d464c2493",
+  "files": {
+    "tests/fixtures/small/profile.html": "9e1ac22d214456044376a3d8ecd91e2c8ad9050d6c44f288e74c0651e1bfff30",
+    "tests/fixtures/small/profile.js": "ef3c7b17393f044e82ac19f53a742af21425f97f9df4f2ae4093ae43f257d3bd"
+  },
+  "latency": {
+    "index_cold": {
+      "median_ms": 8.0176,
+      "p95_ms": 9.1158,
+      "n": 8
+    },
+    "edit_html": {
+      "median_ms": 5.8158,
+      "p95_ms": 23.3138,
+      "n": 168
+    },
+    "edit_js": {
+      "median_ms": 6.0949,
+      "p95_ms": 36.3139,
+      "n": 168
+    }
+  },
+  "estimated_tokens": {
+    "index_cold": 320.0,
+    "edit_html": 331.0,
+    "edit_js": 331.0
+  },
+  "memory_mib": null,
+  "memory_metric": null,
+  "edit_checks": {
+    "passed": 336,
+    "total": 336
+  },
+  "method": {
+    "order": "alternating AB/BA",
+    "runs": 8,
+    "rounds": 21
+  }
+}

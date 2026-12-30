@@ -21,6 +21,8 @@ use std::sync::Arc;
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StatusArgs {
+    /// Optional health, history or doctor. These views never scan sources.
+    view: Option<String>,
     job_id: Option<String>,
 }
 
@@ -45,7 +47,8 @@ struct Mapping {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
-    /// element, selector, function, symbol, text (label), file, chunk, route, component, literal or regex (source).
+    /// auto (query planner), semantic (offline concepts), element, selector, function, symbol, text (label), file, chunk, route, component, literal or regex (source).
+    #[serde(default = "auto_kind")]
     kind: String,
     query: String,
     page_id: Option<String>,
@@ -94,12 +97,21 @@ struct ContextArgs {
     budget_tokens: Option<usize>,
     #[serde(default)]
     include_snippets: bool,
+    /// Remove repeated path metadata, preserving evidence, guards and limitations.
+    #[serde(default)]
+    compact: bool,
+}
+
+fn auto_kind() -> String {
+    "auto".into()
 }
 
 pub struct Server {
     root: Arc<Workspace>,
     pub coordinator: Arc<Coordinator>,
     tool_router: ToolRouter<Self>,
+    // Only metadata, keyed by the revision-bound page cursor. Read after coordinator verification.
+    pages: std::sync::Mutex<std::collections::VecDeque<(String, Value)>>,
 }
 
 type Response = Result<CallToolResult, ErrorData>;
@@ -112,6 +124,7 @@ impl Server {
             root,
             coordinator,
             tool_router: Self::tool_router(),
+            pages: Default::default(),
         })
     }
 
@@ -278,11 +291,36 @@ impl Server {
 
 #[tool_router]
 impl Server {
-    #[tool(description = "Report the published revision, coverage and limits. No source scan.")]
+    #[tool(
+        description = "Report the published revision and limits. Optional view health, history or doctor. No source scan."
+    )]
     async fn status(&self, Parameters(args): Parameters<StatusArgs>) -> Response {
         let s = self.coordinator.status(args.job_id.as_deref()).await;
         if args.job_id.is_some() && s.job.is_none() {
             return self.respond(s.index.as_deref(), Err("JOB_NOT_FOUND"));
+        }
+        if let Some(view) = args.view.as_deref() {
+            let result = match view {
+                "history" => s
+                    .index
+                    .as_ref()
+                    .map(|i| json!({"revisions":i.history}))
+                    .ok_or("NOT_INDEXED"),
+                "health" => s
+                    .index
+                    .as_deref()
+                    .map(|index| index.health())
+                    .ok_or("NOT_INDEXED"),
+                "doctor" => Ok(
+                    json!({"server_version":env!("CARGO_PKG_VERSION"),"state":s.state,
+                    "recovery":s.recovery,"workspace_mode":self.root.follows_workspace,
+                    "automatic_refresh":!self.coordinator.manual,"workers":crate::storage::WORKERS.is_some(),
+                    "graph_valid":s.index.as_ref().map(|i|i.graph.validate().is_ok()),
+                    "planner":["graph","ripgrep","local_concepts"]}),
+                ),
+                _ => Err("INVALID_VIEW"),
+            };
+            return self.respond(s.index.as_deref(), result);
         }
         self.respond(s.index.as_deref(),Ok(json!({"status":s.state,"server_version":env!("CARGO_PKG_VERSION"),
             "root_mode":if self.root.follows_workspace{"workspace"}else{"fixed"},
@@ -295,7 +333,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Index approved local HTML and JS. Explicit files may include Vite, Webpack, Rspack, esbuild, Rollup, Next.js or Parcel reports. Build metadata never grants access to referenced assets."
+        description = "Index approved HTML, JS, TS, JSX, TSX and inline Vue/Svelte scripts. Explicit files may include Vite, Webpack, Rspack, esbuild, Rollup, Next.js or Parcel reports. Build metadata never grants access to referenced assets."
     )]
     async fn index_project(
         &self,
@@ -356,6 +394,16 @@ impl Server {
         }
         let index = publication.index;
         let mut data = json!(publication.job);
+        data["relinked_modules"] = json!(if publication.job.recalculated == 0 {
+            0
+        } else {
+            index.relinked
+        });
+        data["reused_modules"] = json!(if publication.job.recalculated == 0 {
+            index.units.len()
+        } else {
+            index.reused_links
+        });
         data["processed"] = json!(index.coverage.processed);
         data["skipped"] = json!(index.coverage.skipped);
         data["failed"] = json!(index.coverage.failed);
@@ -382,7 +430,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Find nodes by element, selector, function, symbol, text (label), file, chunk, route or component. Use * to list all chunks, routes or components. Use literal or regex to search indexed HTML/JS source for byte ranges, including minified files."
+        description = "Use auto to plan a query or semantic for local concept similarity. Find nodes by element, selector, function, symbol, text (label), file, chunk, route or component. Use * to list all chunks, routes or components. Use literal or regex to search indexed HTML/JS source for byte ranges, including minified files."
     )]
     async fn search(
         &self,
@@ -391,7 +439,9 @@ impl Server {
     ) -> Response {
         if !matches!(
             args.kind.as_str(),
-            "element"
+            "auto"
+                | "semantic"
+                | "element"
                 | "selector"
                 | "function"
                 | "symbol"
@@ -464,6 +514,16 @@ impl Server {
             Ok(window) => Arc::new(window),
             Err(code) => return self.respond(Some(&index), Err(code)),
         };
+        let cache_key = window.cursor(window.offset);
+        let cached = self.pages.lock().ok().and_then(|items| {
+            items
+                .iter()
+                .find(|(key, _)| *key == cache_key)
+                .map(|(_, data)| data.clone())
+        });
+        if let Some(data) = cached {
+            return self.render(Some(&index), Ok(data), Some(&window), 2000);
+        }
         let page = window.clone();
         let i = index.clone();
         let root = self.root.clone();
@@ -478,6 +538,15 @@ impl Server {
         })
         .await
         .unwrap_or(Err("INVALID_SELECTOR"));
+        if let Ok(data) = &result
+            && data.to_string().len() <= MAX_BYTES
+            && let Ok(mut items) = self.pages.lock()
+        {
+            if items.len() >= 24 {
+                items.pop_front();
+            }
+            items.push_back((cache_key, data.clone()));
+        }
         self.render(Some(&index), result, Some(&window), 2000)
     }
 
@@ -652,6 +721,12 @@ impl Server {
                     snippets: args.include_snippets,
                 },
             )
+            .map(|mut data| {
+                if args.compact {
+                    crate::insights::compact(&mut data);
+                }
+                data
+            })
         })
         .await
         .unwrap_or(Err("INVALID_GRAPH"));

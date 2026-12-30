@@ -46,7 +46,13 @@ fn component(name: &str) -> bool {
 }
 
 pub fn script(path: &str) -> bool {
-    matches!(path.rsplit_once('.'), Some((_, "js" | "mjs" | "cjs")))
+    matches!(
+        path.rsplit_once('.'),
+        Some((
+            _,
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte"
+        ))
+    )
 }
 
 pub fn allowed(path: &str) -> bool {
@@ -85,7 +91,13 @@ pub fn build_report(path: &str) -> bool {
 pub fn chunk_name(name: &str) -> bool {
     name.len() <= 512
         && name.split('/').all(component)
-        && matches!(name.rsplit_once('.'), Some((_, "js" | "mjs" | "cjs")))
+        && matches!(
+            name.rsplit_once('.'),
+            Some((
+                _,
+                "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte"
+            ))
+        )
 }
 
 pub fn script_path(page: &str, src: &str) -> Option<String> {

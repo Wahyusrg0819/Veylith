@@ -28,6 +28,8 @@ const ANALYZER: &str = env!("CARGO_PKG_VERSION");
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     schema: u32,
+    #[serde(default)]
+    history: Vec<super::Revision>,
     analyzer: String,
     workspace: String,
     revision: String,
@@ -41,6 +43,27 @@ pub struct Store {
     workspace: String,
 }
 
+fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<T> {
+    let unpacked;
+    let bytes = if let Some(compressed) = raw.strip_prefix(&[0]) {
+        let size = u32::from_le_bytes(
+            compressed
+                .get(..4)
+                .ok_or(INVALID)?
+                .try_into()
+                .map_err(|_| INVALID)?,
+        );
+        if size > 32 << 20 {
+            return Err(INVALID);
+        }
+        unpacked = lz4_flex::block::decompress_size_prepended(compressed).map_err(|_| INVALID)?;
+        unpacked.as_slice()
+    } else {
+        raw
+    };
+    serde_json::from_slice(bytes).map_err(|_| INVALID)
+}
+
 fn rows<T: DeserializeOwned>(tx: &ReadTransaction, table: Records) -> Result<BTreeMap<String, T>> {
     let records = tx.open_table(table).map_err(|_| INVALID)?;
     records
@@ -48,26 +71,7 @@ fn rows<T: DeserializeOwned>(tx: &ReadTransaction, table: Records) -> Result<BTr
         .map_err(|_| FAILED)?
         .map(|item| {
             let (key, data) = item.map_err(|_| FAILED)?;
-            let raw = data.value();
-            let unpacked;
-            let bytes = if let Some(compressed) = raw.strip_prefix(&[0]) {
-                let size = u32::from_le_bytes(
-                    compressed
-                        .get(..4)
-                        .ok_or(INVALID)?
-                        .try_into()
-                        .map_err(|_| INVALID)?,
-                );
-                if size > 32 << 20 {
-                    return Err(INVALID);
-                }
-                unpacked =
-                    lz4_flex::block::decompress_size_prepended(compressed).map_err(|_| INVALID)?;
-                unpacked.as_slice()
-            } else {
-                raw
-            };
-            let decoded = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+            let decoded = decode(data.value())?;
             Ok((key.value().to_owned(), decoded))
         })
         .collect()
@@ -161,8 +165,11 @@ impl Store {
             Err(_) => return Err(FAILED),
         };
         let bytes = meta.get("published").map_err(|_| FAILED)?.ok_or(INVALID)?;
-        let m: Manifest = serde_json::from_slice(bytes.value()).map_err(|_| INVALID)?;
-        if m.schema != SCHEMA || m.analyzer != ANALYZER || m.workspace != self.workspace {
+        let m: Manifest = decode(bytes.value())?;
+        if m.schema != SCHEMA
+            || !(m.analyzer == ANALYZER || m.analyzer == "0.2.0")
+            || m.workspace != self.workspace
+        {
             return Err("SCHEMA_MISMATCH");
         }
         let mut graph = Graph::default();
@@ -195,6 +202,8 @@ impl Store {
             mappings: m.mappings.into_iter().collect(),
             revision: m.revision,
             coverage: m.coverage,
+            history: m.history,
+            ..Index::default()
         }))
     }
 
@@ -221,6 +230,7 @@ impl Store {
         replace(&tx, REPORTS, &index.reports, &cancelled)?;
         let manifest = Manifest {
             schema: SCHEMA,
+            history: index.history.clone(),
             analyzer: ANALYZER.into(),
             workspace: self.workspace.clone(),
             revision: index.revision.clone(),

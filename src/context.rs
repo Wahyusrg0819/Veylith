@@ -96,6 +96,9 @@ impl Index {
         if query.trim().is_empty() || query.len() > 512 || !(1..=50).contains(&limit) {
             return Err("LIMIT_EXCEEDED");
         }
+        if kind == "auto" {
+            return self.planned(root, query, page, window);
+        }
         if !matches!(
             kind,
             "element"
@@ -109,6 +112,7 @@ impl Index {
                 | "regex"
                 | "route"
                 | "component"
+                | "semantic"
         ) {
             return Err("UNSUPPORTED_KIND");
         }
@@ -128,7 +132,51 @@ impl Index {
         if matches!(kind, "literal" | "regex") {
             return self.grep(root, kind, query, page, &loaded, window);
         }
-        if kind == "selector" {
+        if kind == "semantic" {
+            let embeddings = self
+                .embeddings
+                .get_or_init(|| crate::planner::Embeddings::build(&self.graph))
+                .as_ref()
+                .map_err(|e| *e)?;
+            let mut hits: Vec<_> = embeddings
+                .rank(query)
+                .into_iter()
+                .filter_map(|(pos, score)| {
+                    let n = self.lookup.node(&self.graph, pos);
+                    (page.is_none()
+                        || n.page_id.as_deref() == page
+                        || (n.page_id.is_none() && loaded.contains(n.source_id.as_str())))
+                    .then_some((n, score))
+                })
+                .collect();
+            hits.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.node_id.cmp(&b.node_id)));
+            let total = hits.len();
+            if window.offset > 0 && window.offset >= total {
+                return Err("INVALID_CURSOR");
+            }
+            let matches: Vec<_> = hits
+                .into_iter()
+                .skip(window.offset)
+                .take(limit)
+                .map(|(n, s)| {
+                    let mut v = json!(n);
+                    v["similarity"] = json!((s * 1000.).round() / 1000.);
+                    v["match_reason"] = json!("semantic");
+                    v
+                })
+                .collect();
+            return Ok(json!({"total":total,"matches":matches,"engine":"local_concepts"}));
+        }
+        let simple_id = query.strip_prefix('#').filter(|id| {
+            id.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        });
+        if kind == "selector" && simple_id.is_none() {
+            if query.contains("::") {
+                return Err("UNSUPPORTED_SELECTOR");
+            }
             let selector = scraper::Selector::parse(query).map_err(|_| "INVALID_SELECTOR")?;
             let all = scraper::Selector::parse("*").map_err(|_| "INVALID_SELECTOR")?;
             for p in self
@@ -158,6 +206,9 @@ impl Index {
             let matched = match (&node.locator, kind) {
                 (_, "chunk" | "route" | "component") => {
                     node.kind == kind && (query == "*" || node.label.contains(query))
+                }
+                (Locator::Structural { id, .. }, "selector") if simple_id.is_some() => {
+                    id.as_deref() == simple_id
                 }
                 (Locator::Structural { order, .. }, "selector") => {
                     selected.contains(&(node.source_id.as_str(), *order))

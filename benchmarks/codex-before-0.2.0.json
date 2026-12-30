@@ -1,0 +1,102 @@
+{
+  "transport": "mcp-stdio",
+  "version": "0.2.0",
+  "binary_sha256": "fdbf2c263a172e4a0964c7c174bf879cd11bacd518740e44ba01420d464c2493",
+  "files": {
+    "tests/fixtures/small/profile.html": "9e1ac22d214456044376a3d8ecd91e2c8ad9050d6c44f288e74c0651e1bfff30",
+    "tests/fixtures/small/profile.js": "ef3c7b17393f044e82ac19f53a742af21425f97f9df4f2ae4093ae43f257d3bd"
+  },
+  "latency": {
+    "index_cold": {
+      "median_ms": 5.6266,
+      "p95_ms": 6.333,
+      "n": 24
+    },
+    "index_unchanged": {
+      "median_ms": 1.1997,
+      "p95_ms": 1.6256,
+      "n": 504
+    },
+    "first_function": {
+      "median_ms": 1.25,
+      "p95_ms": 1.8727,
+      "n": 24
+    },
+    "first_selector": {
+      "median_ms": 2.052,
+      "p95_ms": 3.1591,
+      "n": 24
+    },
+    "first_chunk": {
+      "median_ms": 1.2473,
+      "p95_ms": 1.7403,
+      "n": 24
+    },
+    "first_literal": {
+      "median_ms": 2.4006,
+      "p95_ms": 3.0249,
+      "n": 24
+    },
+    "first_regex": {
+      "median_ms": 3.2149,
+      "p95_ms": 4.3356,
+      "n": 24
+    },
+    "context": {
+      "median_ms": 1.4278,
+      "p95_ms": 1.8699,
+      "n": 504
+    },
+    "function": {
+      "median_ms": 1.2084,
+      "p95_ms": 1.6385,
+      "n": 480
+    },
+    "selector": {
+      "median_ms": 1.9589,
+      "p95_ms": 2.7156,
+      "n": 480
+    },
+    "chunk": {
+      "median_ms": 1.2207,
+      "p95_ms": 1.6355,
+      "n": 480
+    },
+    "literal": {
+      "median_ms": 2.2322,
+      "p95_ms": 3.1502,
+      "n": 480
+    },
+    "regex": {
+      "median_ms": 2.8003,
+      "p95_ms": 3.6522,
+      "n": 480
+    }
+  },
+  "estimated_tokens": {
+    "index_cold": 320.0,
+    "index_unchanged": 331.0,
+    "first_function": 401.0,
+    "first_selector": 426.0,
+    "first_chunk": 374.0,
+    "first_literal": 345.0,
+    "first_regex": 345.0,
+    "context": 1334.0,
+    "function": 401.0,
+    "selector": 426.0,
+    "chunk": 374.0,
+    "literal": 345.0,
+    "regex": 345.0
+  },
+  "memory_mib": 11.29,
+  "memory_metric": "peak working set",
+  "search_checks": {
+    "passed": 2520,
+    "total": 2520
+  },
+  "method": {
+    "order": "alternating AB/BA",
+    "runs": 24,
+    "rounds": 21
+  }
+}

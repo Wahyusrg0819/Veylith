@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Veylith · Index health</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f3;color:#192e31;font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+header{background:#102e30;color:#fff}header>div,main{max-width:1450px;padding:0 4vw;margin:auto}
+header>div,.row,nav,.bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header>div{padding-block:18px}header strong{font-size:21px;letter-spacing:-.8px}
+.spacer{flex:1}header small{color:#a7ccc3}code,.mono{font:12px Consolas,monospace;overflow-wrap:anywhere}
+h1{font-size:31px;letter-spacing:-1px;margin:24px 0 5px}h2{font-size:17px;margin:0}h3{font-size:14px;margin:15px 0 5px}
+p{margin:4px 0 12px}small,.sub{color:#566b70}small{font-size:12px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:20px 0}
+article,section{border:1px solid #dbe3e0;border-radius:13px;background:white;overflow:hidden}
+article{padding:15px 19px}article b{display:block;font-weight:600;font-size:28px;line-height:1.35;letter-spacing:-.8px}
+article strong{color:#087965}nav{border-bottom:1px solid #dce4df;padding:15px}
+input,select,button{border:1px solid #c7d6d0;border-radius:7px;font:inherit;color:inherit;background:white;padding:7px 12px;max-width:100%}
+input{width:238px}button,select{cursor:pointer}button:hover,button:focus{background:#dcf5eb}button:disabled{opacity:.5;cursor:default}
+.split{display:grid;grid-template-columns:minmax(0,1fr) 300px}
+aside{border-left:1px solid #dce4df;padding:17px;overflow:auto;max-height:735px;overflow-wrap:anywhere}
+aside button{display:block;text-align:left;width:100%;font-size:12px;margin:6px 0}
+.stage{overflow:auto;max-height:735px;min-height:390px;background:radial-gradient(#c3d7d0 0.75px,transparent 1px) 0 0/17px 17px,#fafcfb}
+svg{display:block}#graph{width:100%;min-width:650px}g[role=button]{cursor:pointer}g:focus rect,g:hover rect{stroke:#0a7f6c;stroke-width:2.4}
+.bar{padding:11px 16px;border-top:1px solid #dce4df;font-size:12px}.dot{display:inline-block;width:9px;height:9px;border-radius:10px;margin-right:4px}
+.grid{display:grid;grid-template-columns:1fr 1.4fr;gap:14px;margin:15px 0 25px}.grid article{overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:12px;text-align:left}td,th{padding:8px 7px;border-bottom:1px solid #ecf0ef}
+footer{padding-bottom:25px;color:#506365}#summary{background:#e5f6ee;color:#075f51;border-radius:16px;padding:4px 12px}
+@media(max-width:830px){.stats{grid-template-columns:1fr 1fr}.split,.grid{grid-template-columns:1fr}aside{border-left:0;border-top:1px solid #dce4df}.stage{min-height:250px}}
+</style>
+<header><div><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 6L15 26 28 6M15 26V11" stroke="#8be5ca" stroke-width="3" fill="none"/><g fill="#8be5ca"><circle cx="4" cy="6" r="3"/><circle cx="28" cy="6" r="3"/><circle cx="15" cy="11" r="3"/><circle cx="15" cy="26" r="3"/></g></svg><strong>Veylith</strong><small> / &nbsp; Local index</small><div class="spacer"></div><small>Revision</small><code id="revision"></code></div></header>
+<main><div class="row"><h1>Index health</h1><div class="spacer"></div><span id="summary"></span></div>
+<div class="sub">Published snapshot · Static evidence only</div>
+<div class="stats" id="stats"></div>
+<section><nav><h2>Dependency graph</h2><div class="spacer"></div><input id="filter" type="search" aria-label="Search nodes" placeholder="Find a symbol or file"><select id="kind" aria-label="Relationship"><option value="">All relationships</option></select><button id="reset">Reset</button></nav>
+<div class="split"><div class="stage"><svg id="graph" aria-label="Select a node to view its connections"></svg></div><aside id="detail"></aside></div>
+<div class="bar"><span><i class="dot" style="background:#128675"></i>Resolved</span><span><i class="dot" style="background:#b07828"></i>Candidate</span><div class="spacer"></div><span id="count"></span><button id="prev">Previous</button><button id="next">Next</button></div></section>
+<div class="grid"><article><h2>Diagnostics</h2><div id="issues"></div></article><article><h2>Revision history</h2><table><thead><tr><th>Revision</th><th>Published locally</th><th>Parsed</th><th>Changed</th></tr></thead><tbody id="history"></tbody></table></article></div>
+<footer>Coverage describes files in the approved scope. Runtime behavior and completeness of inferred dependencies remain unverified.</footer></main>
+<script type="application/json" id="data">/*SNAPSHOT*/</script>
+<script>
+"use strict"
+const $=id=>document.getElementById(id), data=JSON.parse($("data").textContent), h=data.health
+function add(p,tag,text){const el=document.createElement(tag);el.textContent=text;p.append(el);return el}
+$("revision").textContent=data.revision
+$("summary").textContent=h.scope==="files"?"Selected files":"Workspace"
+for(const [title,num,caption] of [["Files parsed",h.processed+" / "+h.files,h.failed+" failed"],["Graph nodes",h.nodes,(h.kinds.chunk||0)+" chunks"],["Relationships",h.edges,h.resolved+" resolved · "+h.candidates+" candidates"],["Unresolved",h.unresolved,h.skipped+" skipped items"]]){
+ const card=add($("stats"),"article","");add(card,"small",title);add(card,"b",num);add(card,"small",caption)
+}
+const nodes=new Map(data.nodes.map(n=>[n[0],n])), graph=$("graph"), detail=$("detail")
+for(const k of [...new Set(data.edges.map(e=>e[2]))].sort())add($("kind"),"option",k).value=k
+for(const [reason,n] of Object.entries(h.diagnostics))add($("issues"),"p",reason+" · "+n)
+for(const [file,reason] of data.issues)add($("issues"),"p",file+" · "+reason)
+if(!$("issues").children.length)add($("issues"),"p","No diagnostics in this snapshot.")
+for(const row of data.history){const tr=add($("history"),"tr","");for(const v of [row.id.slice(0,10),new Date(row.published_ms).toLocaleString(),row.processed,row.changed])add(tr,"td",v)}
+function svg(p,name,a={},text=""){const el=document.createElementNS("http://www.w3.org/2000/svg",name);for(const [k,v] of Object.entries(a))el.setAttribute(k,v);el.textContent=text;p.append(el);return el}
+const pageSize=18
+let active=null,page=0
+function choose(id){active=id;page=0;draw()}
+function draw(){
+ const term=$("filter").value.toLowerCase().trim(), kind=$("kind").value
+ const edges=data.edges.filter(e=>!kind||e[2]===kind)
+ const nearby=edges.filter(e=>e[0]===active||e[1]===active)
+ const peers=new Set((active?nearby:edges).flatMap(e=>e.slice(0,2)))
+ const match=data.nodes.filter(n=>(!kind||peers.has(n[0]))&&n.slice(1).join(" ").toLowerCase().includes(term))
+ match.sort((a,b)=>Number(b[0]===active)-Number(a[0]===active)||Number(peers.has(b[0]))-Number(peers.has(a[0]))||a[2].localeCompare(b[2])||a[1].localeCompare(b[1]))
+ const shown=match.slice(page*pageSize,(page+1)*pageSize), pos=new Map()
+ graph.replaceChildren();detail.replaceChildren()
+ const height=Math.max(405,Math.ceil(shown.length/3)*98+42)
+ graph.setAttribute("viewBox","0 0 820 "+height)
+ const defs=svg(graph,"defs"),arrow=svg(defs,"marker",{id:"arrow",viewBox:"0 0 10 10",refX:9,refY:5,markerWidth:6,markerHeight:6,orient:"auto-start-reverse"})
+ svg(arrow,"path",{d:"M0 0L10 5 0 10Z",fill:"#517572"})
+ shown.forEach(([id],i)=>pos.set(id,[30+(i%3)*280,27+Math.floor(i/3)*98]))
+ for(const [from,to,rel,score] of edges){
+   if(!pos.has(from)||!pos.has(to))continue
+   const [x,y]=pos.get(from),[u,v]=pos.get(to),hot=!active||active===from||active===to
+   let d
+   if(from===to)d="M"+(x+142)+" "+y+"q-30 -32 -63 0"
+   else if(x===u && Math.abs(y-v)>98){
+     const side=x+221
+     d="M"+(x+200)+" "+(y+28)+"Q"+side+" "+(y+28)+" "+side+" "+(y+(y<v?43:13))+"V"+(v+(v<y?43:13))+"Q"+side+" "+(v+28)+" "+(u+200)+" "+(v+28)
+   }
+   else if(Math.abs(x-u)>280 || (y!==v && x!==u)){
+     const a=x<u?x+200:x,b=x<u?u:u+200,sign=x<u?1:-1
+     const lane=y<v?y+76:y-14
+     d="M"+a+" "+(y+28)+"h"+(sign*29)+"V"+lane+"H"+(b-sign*27)+"V"+(v+28)+"H"+b
+   }
+   else if(x===u){const a=y<v?y+56:y,b=y<v?v:v+56;d="M"+(x+109)+" "+a+"C"+(x+90)+" "+((a+b)/2)+" "+(x+128)+" "+((a+b)/2)+" "+(x+109)+" "+b}
+   else{const a=x<u?x+200:x,b=x<u?u:u+200;d="M"+a+" "+(y+28)+"C"+((a+b)/2)+" "+(y+28)+" "+((a+b)/2)+" "+(v+28)+" "+b+" "+(v+28)}
+   const path=svg(graph,"path",{d,stroke:score===2?"#128675":"#b07828","stroke-width":hot?2:1,"stroke-dasharray":score===1?"5 4":"none",opacity:hot?.82:.17,fill:"none","marker-end":"url(#arrow)"})
+   svg(path,"title",{},rel)
+ }
+ for(const [id,label,type,file] of shown){
+   const [x,y]=pos.get(id),on=id===active,g=svg(graph,"g",{role:"button",tabindex:"0",transform:"translate("+x+" "+y+")"})
+   svg(g,"rect",{width:200,height:56,rx:10,fill:on?"#103f3a":"white",stroke:on?"#103f3a":"#c8dad5"})
+   svg(g,"text",{x:13,y:20,fill:on?"#85e5c3":"#087965","font-size":11},type.toUpperCase())
+   svg(g,"text",{x:13,y:41,fill:on?"#fff":"#193333","font-size":14,"font-weight":"600"},label.length>22?"…"+label.slice(-20):label||"(anonymous)")
+   svg(g,"title",{},label+" · "+file)
+   g.onclick=()=>choose(id);g.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();choose(id)}}
+ }
+ if(!shown.length)svg(graph,"text",{x:32,y:50,fill:"#435853"},"No nodes match these filters.")
+ if(active){
+   const n=nodes.get(active);add(detail,"small",n[2].toUpperCase());add(detail,"h2",n[1]||"(anonymous)");add(detail,"code",n[3])
+   add(detail,"h3",nearby.length+" connections")
+   for(const [from,to,rel,score,eid,file,loc,rule,guards] of nearby){
+     const id=from===active?to:from
+     add(detail,"button",(from===active?"→ ":"← ")+rel+" · "+nodes.get(id)[1]).onclick=()=>{ $("filter").value="";choose(id) }
+     add(detail,"small",(score===2?"Resolved":"Candidate")+" · "+rule+" · "+guards+" guards")
+     add(detail,"div",file+" · "+(loc.start!==undefined?loc.start+"–"+loc.end:loc.pointer??("DOM "+loc.order)))
+     add(detail,"code",eid)
+   }
+ }else{
+   add(detail,"h2","Explore the graph")
+   add(detail,"p","Select a node to bring its neighbors forward and inspect the evidence for each link.")
+   add(detail,"h3","Node types");for(const [k,v] of Object.entries(h.kinds))add(detail,"div",k+" · "+v)
+ }
+ $("count").textContent=(match.length?page*pageSize+1:0)+"–"+(page*pageSize+shown.length)+" of "+match.length+" nodes"
+ if(data.nodes.length<h.nodes||data.edges.length<h.edges)$("count").textContent+=" · bounded preview"
+ $("prev").disabled=!page;$("next").disabled=(page+1)*pageSize>=match.length
+}
+$("reset").onclick=()=>{$("filter").value="";$("kind").value="";choose(null)}
+$("filter").oninput=$("kind").onchange=()=>choose(null)
+$("prev").onclick=()=>{page--;draw()};$("next").onclick=()=>{page++;draw()};draw()
+</script></html>

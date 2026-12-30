@@ -1,0 +1,55 @@
+name: Veylith MCP benchmark
+on:
+  pull_request:
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'scripts/bench_codex.py', '.github/workflows/benchmark.yml']
+  push:
+    branches: [main]
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'scripts/bench_codex.py', '.github/workflows/benchmark.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build two release binaries
+        shell: pwsh
+        env:
+          PRIOR: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          $prior = $env:PRIOR
+          if (!$prior -or $prior -match '^0+$') { $prior = git rev-parse HEAD^ }
+          if ($prior -notmatch '^[a-f0-9]{40}$') {throw 'Invalid baseline commit'}
+          $old = Join-Path $env:RUNNER_TEMP 'veylith-base'
+          git worktree add --detach $old $prior
+          if ($LASTEXITCODE) {throw 'Baseline checkout failed'}
+          cargo build --manifest-path "$old/Cargo.toml" --release --locked --target-dir target
+          if ($LASTEXITCODE) {throw 'Baseline build failed'}
+          Copy-Item -LiteralPath target/release/veylith.exe -Destination target/before.exe
+          cargo build --release --locked --target-dir target
+          if ($LASTEXITCODE) {throw 'Candidate build failed'}
+      - name: Compare the approved two-file fixture
+        shell: pwsh
+        run: |
+          python scripts/bench_codex.py target/release/veylith.exe target/after.json --before-binary target/before.exe --baseline target/before.json --runs 16 --rounds 21
+          if ($LASTEXITCODE) {throw 'MCP correctness checks failed'}
+          $before = Get-Content -LiteralPath target/before.json -Raw | ConvertFrom-Json -AsHashtable
+          $after = Get-Content -LiteralPath target/after.json -Raw | ConvertFrom-Json -AsHashtable
+          $lines = @('## MCP latency on two files', '', '| Operation | Before (ms) | After (ms) | Change (%) |', '|---|---:|---:|---:|')
+          foreach ($key in $after.change_percent.Keys) {
+            $lines += "| $key | $($before.latency[$key].median_ms) | $($after.latency[$key].median_ms) | $($after.change_percent[$key]) |"
+          }
+          $lines += "Checks passed $($after.search_checks.passed) / $($after.search_checks.total). Lower latency is better."
+          python scripts/bench_codex.py target/release/veylith.exe target/edits-after.json --before-binary target/before.exe --baseline target/edits-before.json --runs 8 --rounds 21 --edits
+          if ($LASTEXITCODE) {throw 'Incremental update checks failed'}
+          $edits = Get-Content -LiteralPath target/edits-after.json -Raw | ConvertFrom-Json -AsHashtable
+          $lines += ''
+          $lines += "Incremental edits passed $($edits.edit_checks.passed) / $($edits.edit_checks.total). Median HTML change $($edits.change_percent.edit_html)%, JS change $($edits.change_percent.edit_js)%."
+          $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY

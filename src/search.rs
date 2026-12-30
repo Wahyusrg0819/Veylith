@@ -22,6 +22,13 @@ pub struct Lookup {
 }
 
 impl Lookup {
+    pub fn has_symbol(&self, name: &str) -> bool {
+        self.symbols.contains_key(name)
+    }
+    pub fn node<'a>(&self, graph: &'a Graph, pos: u32) -> &'a Node {
+        &graph.nodes[&self.ids[pos as usize]]
+    }
+
     pub fn build(graph: &Graph) -> Self {
         let mut lookup = Self {
             grams: Some(HashMap::new()),

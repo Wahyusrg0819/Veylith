@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="498" viewBox="0 0 1000 498" role="img" aria-labelledby="title desc">
+  <title id="title">Codex search latency in Veylith 0.2.0 and 0.3.0</title>
+  <desc id="desc">Median milliseconds across eight pairs on two synthetic files. Repeated searches got faster. The first literal and regex queries took longer.</desc>
+  <rect width="1000" height="498" rx="20" fill="#0b2032"/>
+  <g font-family="Segoe UI,Arial,sans-serif" fill="#eef7ff">
+    <text x="32" y="45" font-size="26" font-weight="700">Search latency in Codex</text>
+    <text x="32" y="74" font-size="16" fill="#b5cbdb">Median milliseconds · 2 files · 8 paired runs · lower is better</text>
+    <rect x="686" y="31" width="14" height="14" rx="3" fill="#92acc8"/><text x="710" y="44" font-size="17">v0.2.0</text>
+    <rect x="838" y="31" width="14" height="14" rx="3" fill="#54e2c6"/><text x="862" y="44" font-size="17">v0.3.0</text>
+    <path d="M32 95H968M32 287H968" stroke="#294457"/>
+    <g fill="#a8bdd1" font-size="14" font-weight="600" letter-spacing="1.1">
+      <text x="32" y="123">FIRST SEARCH</text>
+      <text x="32" y="317">REPEATED SEARCH</text>
+      <text x="964" y="123" text-anchor="end">CHANGE</text>
+    </g>
+    <path d="M250 138V274M250 329V467" stroke="#254056"/><text x="250" y="123" text-anchor="middle" fill="#9fb9d1" font-size="15">0</text>
+    <path d="M360 138V274M360 329V467" stroke="#254056"/><text x="360" y="123" text-anchor="middle" fill="#9fb9d1" font-size="15">1</text>
+    <path d="M470 138V274M470 329V467" stroke="#254056"/><text x="470" y="123" text-anchor="middle" fill="#9fb9d1" font-size="15">2</text>
+    <path d="M580 138V274M580 329V467" stroke="#254056"/><text x="580" y="123" text-anchor="middle" fill="#9fb9d1" font-size="15">3</text>
+    <path d="M690 138V274M690 329V467" stroke="#254056"/><text x="690" y="123" text-anchor="middle" fill="#9fb9d1" font-size="15">4</text>
+    <text x="32" y="164" font-size="18" font-weight="600">Selector</text>
+    <rect x="250" y="142" width="291.23" height="12" rx="3" fill="#92acc8"/><text x="551.23" y="153" font-size="16" fill="#92acc8">2.65</text>
+    <rect x="250" y="162" width="213.40" height="12" rx="3" fill="#54e2c6"/><text x="473.40" y="173" font-size="16" fill="#54e2c6">1.94</text>
+    <text x="964" y="164" font-size="19" font-weight="600" text-anchor="end" fill="#54e2c6">−26.7%</text>
+    <text x="32" y="212" font-size="18" font-weight="600">Literal</text>
+    <rect x="250" y="190" width="383.25" height="12" rx="3" fill="#92acc8"/><text x="643.25" y="201" font-size="16" fill="#92acc8">3.48</text>
+    <rect x="250" y="210" width="462.98" height="12" rx="3" fill="#54e2c6"/><text x="722.98" y="221" font-size="16" fill="#54e2c6">4.21</text>
+    <text x="964" y="212" font-size="19" font-weight="600" text-anchor="end" fill="#ffc49c">+20.8%</text>
+    <text x="32" y="260" font-size="18" font-weight="600">Regex</text>
+    <rect x="250" y="238" width="466.52" height="12" rx="3" fill="#92acc8"/><text x="726.52" y="249" font-size="16" fill="#92acc8">4.24</text>
+    <rect x="250" y="258" width="497.71" height="12" rx="3" fill="#54e2c6"/><text x="757.71" y="269" font-size="16" fill="#54e2c6">4.52</text>
+    <text x="964" y="260" font-size="19" font-weight="600" text-anchor="end" fill="#ffc49c">+6.7%</text>
+    <text x="32" y="358" font-size="18" font-weight="600">Selector</text>
+    <rect x="250" y="336" width="260.82" height="12" rx="3" fill="#92acc8"/><text x="520.82" y="347" font-size="16" fill="#92acc8">2.37</text>
+    <rect x="250" y="356" width="185.44" height="12" rx="3" fill="#54e2c6"/><text x="445.44" y="367" font-size="16" fill="#54e2c6">1.69</text>
+    <text x="964" y="358" font-size="19" font-weight="600" text-anchor="end" fill="#54e2c6">−28.9%</text>
+    <text x="32" y="406" font-size="18" font-weight="600">Literal</text>
+    <rect x="250" y="384" width="308.29" height="12" rx="3" fill="#92acc8"/><text x="568.29" y="395" font-size="16" fill="#92acc8">2.80</text>
+    <rect x="250" y="404" width="178.31" height="12" rx="3" fill="#54e2c6"/><text x="438.31" y="415" font-size="16" fill="#54e2c6">1.62</text>
+    <text x="964" y="406" font-size="19" font-weight="600" text-anchor="end" fill="#54e2c6">−42.2%</text>
+    <text x="32" y="454" font-size="18" font-weight="600">Regex</text>
+    <rect x="250" y="432" width="372.71" height="12" rx="3" fill="#92acc8"/><text x="632.71" y="443" font-size="16" fill="#92acc8">3.39</text>
+    <rect x="250" y="452" width="183.11" height="12" rx="3" fill="#54e2c6"/><text x="443.11" y="463" font-size="16" fill="#54e2c6">1.66</text>
+    <text x="964" y="454" font-size="19" font-weight="600" text-anchor="end" fill="#54e2c6">−50.9%</text>
+  </g>
+</svg>

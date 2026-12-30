@@ -238,12 +238,17 @@ impl<'a> Facts<'_, 'a> {
         for stmt in &program.body {
             match stmt {
                 Statement::ImportDeclaration(d) => {
+                    if d.import_kind.is_type() || d.specifiers.as_ref().is_some_and(|items| !items.is_empty() &&
+                        items.iter().all(|s| matches!(s,ImportDeclarationSpecifier::ImportSpecifier(spec) if spec.import_kind.is_type()))) { continue; }
                     let Some(path) = out.source(&d.source) else {
                         continue;
                     };
                     for s in d.specifiers.iter().flatten() {
                         let (local, name) = match s {
                             ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                if s.import_kind.is_type() {
+                                    continue;
+                                }
                                 (&s.local, Some(s.imported.name().to_string()))
                             }
                             ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
@@ -259,8 +264,17 @@ impl<'a> Facts<'_, 'a> {
                     }
                 }
                 Statement::ExportFromDeclaration(d) => {
+                    if d.export_kind.is_type()
+                        || (!d.specifiers.is_empty()
+                            && d.specifiers.iter().all(|s| s.export_kind.is_type()))
+                    {
+                        continue;
+                    }
                     if let Some(path) = out.source(&d.source) {
                         for s in &d.specifiers {
+                            if s.export_kind.is_type() {
+                                continue;
+                            }
                             out.forwards.insert(
                                 s.exported.name().to_string(),
                                 (path.clone(), s.local.name().to_string()),
@@ -269,6 +283,9 @@ impl<'a> Facts<'_, 'a> {
                     }
                 }
                 Statement::ExportAllDeclaration(d) => {
+                    if d.export_kind.is_type() {
+                        continue;
+                    }
                     out.source(&d.source);
                 }
                 Statement::ExportDeclaration(d) => {

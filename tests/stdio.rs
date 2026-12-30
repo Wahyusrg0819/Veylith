@@ -1009,3 +1009,67 @@ fn enumerate_chunks_and_follow_route_candidates_through_mcp() {
     );
     c.eof();
 }
+
+#[test]
+fn planned_and_cached_search_respect_revisions_and_subsets() {
+    let mut c = Client::new();
+    c.initialize();
+    assert_eq!(c.call("status", json!({}))["data"]["status"], "unindexed");
+    let old = c.call("index_project", json!({"files":["profile.js"]}));
+    let request = json!({"query":"literal:onSave"});
+    let hit = c.call("search", request.clone());
+    assert_eq!(hit["data"]["plan"]["engine"], "ripgrep");
+    assert_eq!(hit["data"]["total"], 2);
+    assert_eq!(hit, c.call("search", request.clone()));
+    fs::write(c.root.path().join("profile.js"), "function replacement(){}").unwrap();
+    let refreshed = c.call("search", request);
+    assert_ne!(old["revision"], refreshed["revision"]);
+    assert_eq!(refreshed["data"]["total"], 0);
+    assert_eq!(
+        c.call("search", json!({"query":"#save"}))["data"]["total"],
+        0
+    );
+    let health = c.call("status", json!({"view":"health"}));
+    assert_eq!(health["data"]["files"], 1);
+    assert_eq!(health["data"]["scope"], "files");
+    c.restart(false);
+    let history = c.call("status", json!({"view":"history"}));
+    assert_eq!(history["data"]["revisions"][1]["id"], old["revision"]);
+    c.eof();
+}
+
+#[test]
+fn compact_keeps_evidence_and_static_classification() {
+    let mut c = Client::new();
+    c.initialize();
+    c.call("status", json!({}));
+    c.call(
+        "index_project",
+        json!({"files":["profile.html","profile.js"]}),
+    );
+    let found = c.call("search", json!({"query":"#save"}));
+    let mut request = json!({"node_id":found["data"]["matches"][0]["node_id"],
+        "revision":found["revision"],"intent":"event_flow","event":"click"});
+    let full = c.call("get_context", request.clone());
+    request["compact"] = json!(true);
+    let compact = c.call("get_context", request);
+    assert_eq!(compact["data"]["compact"], true);
+    assert!(
+        compact["estimated_tokens"].as_u64().unwrap() < full["estimated_tokens"].as_u64().unwrap()
+    );
+    assert_eq!(compact["data"]["limitations"], full["data"]["limitations"]);
+    let paths = full["data"]["paths"].as_array().unwrap();
+    assert_eq!(
+        compact["data"]["paths"].as_array().unwrap().len(),
+        paths.len()
+    );
+    for (i, path) in paths.iter().enumerate() {
+        let row = &compact["data"]["paths"][i];
+        let mut evidence = row["ancestors"].as_array().cloned().unwrap_or_default();
+        evidence.push(row["edge"]["evidence_id"].clone());
+        assert_eq!(path["path"], json!(evidence));
+        assert_eq!(path["edge"]["locator"], row["edge"]["locator"]);
+        assert_eq!(row["edge"]["confidence"], 2);
+    }
+    c.eof();
+}
